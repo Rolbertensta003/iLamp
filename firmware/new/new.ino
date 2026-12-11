@@ -1,56 +1,31 @@
 /*
-  ============================================================================
-   Light Strip Controller  -  Version 0.1  -  Designed by Ro-Han G.
-   Board: ESP32-C3 Super Mini
-  ============================================================================
+  iLamp - Light Strip Controller v0.1
+  Board     : ESP32-S3 (Super Mini / DevKitC-1)
+  Arduino   : ESP32S3 Dev Module, USB CDC On Boot: Enabled (native USB-C;
+              use "Disabled" only if you flash over a UART bridge),
+              CPU Frequency: 160 MHz,
+              Partition Scheme: Huge APP (3MB No OTA/1MB SPIFFS) on 4 MB boards
+              (PSRAM: enable for your module if you like, not required)
+  Libraries : Adafruit NeoPixel, Adafruit GFX, Adafruit SSD1306 (+ Adafruit BusIO)
 
-  FEATURES
-   - WiFi setup through a captive portal, up to 5 saved networks, reduced
-     WiFi TX power (8.5 dBm, also fixes Super Mini antenna issues)
-   - Web dashboard (http://esp32led.local): lamp preview with pull cord,
-     volume-style brightness, colour, warm / cold / pure white, rainbow,
-     blink, music (beat sync), on delay + off delay, OLED note editor,
-     saved WiFi list with manual add
-   - Compiles on ESP32 core 3.x (desktop IDE) and 2.x (Arduino Cloud editor)
-   - I2S microphone: bass beat detection in Music mode, double clap toggle
-     in Auto and No-WiFi mode
-   - OLED + rotary encoder: home screen (network + IP), scrollable menu,
-     note shown after the knob has been idle for a while
-   - Last colour, brightness, settings and the note survive power loss
+  Pins (ESP32-S3)
+   GPIO4   LED strip DIN (330 ohm series resistor)
+   GPIO5   I2S mic WS        GPIO6   I2S mic SCK      GPIO7   I2S mic SD (mic L/R to GND)
+   GPIO8   OLED SDA          GPIO9   OLED SCL
+   GPIO10  Encoder CLK       GPIO11  Encoder DT       GPIO12  Encoder SW (encoder VCC to 3V3)
+   GPIO1   Battery sense: Battery+ -> 100k -> GPIO1 -> 22k -> GND (3S pack)
+   Free    GPIO2, GPIO13-GPIO18, GPIO21, GPIO47, GPIO48
+           GPIO0, GPIO3, GPIO45 and GPIO46 are strapping pins; GPIO19/20 are the
+           native USB lines; GPIO35-37 are used by PSRAM on octal-flash modules.
+           The encoder interrupt reads the GPIO 0-31 input register directly,
+           so keep encoder pins below GPIO32.
+   The LED strip runs from its own 5 V supply; all grounds are joined.
 
-  SYSTEM MODES (chosen automatically)
-   Music   : WiFi connected and the Music light mode selected
-   Auto    : WiFi connected, any other light mode. Double clap toggles.
-   No-WiFi : WiFi off, or the setup portal is running. Double clap toggles.
-
-  ROTARY ENCODER
-   Home / note screen : press = open menu, turn = wake up
-   Lists              : turn = scroll, press = select
-   Back               : turn LEFT more than 2 clicks past the top of a list
-                        (or past the lowest value of a setting),
-                        press on info screens, long press = home screen
-
-  LIBRARIES (Library Manager)
-   Adafruit NeoPixel, Adafruit GFX Library, Adafruit SSD1306 (+ Adafruit BusIO)
-
-  ARDUINO IDE SETTINGS
-   Board            : ESP32C3 Dev Module
-   USB CDC On Boot  : Enabled
-   Partition Scheme : Huge APP (3MB No OTA/1MB SPIFFS)   <- recommended (sketch is ~1.2 MB,
-                      the default 1.3 MB scheme is almost full)
-
-  PIN MAPPING
-   LED strip DIN  -> GPIO3   (330 ohm resistor recommended)
-   I2S mic WS     -> GPIO4
-   I2S mic SCK    -> GPIO5
-   I2S mic SD     -> GPIO6   (mic L/R pin to GND = left channel)
-   OLED SDA       -> GPIO8
-   OLED SCL       -> GPIO9
-   Encoder CLK/A  -> GPIO0
-   Encoder DT/B   -> GPIO1
-   Encoder SW     -> GPIO7
-   Encoder +/VCC  -> 3V3, GND -> GND
-   Strip 5V from an external supply, all grounds connected together.
+  Knob
+   Home / note : press = menu, turn = wake up
+   Lists       : turn = scroll, press = select
+   Back        : turn left 3 clicks past the top, or press on info screens; long press = home
+   Battery cal : turn = adjust (fast turn = 10x steps), press = save, long press = cancel
 */
 
 #include <WiFi.h>
@@ -59,6 +34,7 @@
 #include <Preferences.h>
 #include <ESPmDNS.h>
 #include <Wire.h>
+#include <time.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <Adafruit_NeoPixel.h>
@@ -66,8 +42,9 @@
 #include <Fonts/FreeSansBold9pt7b.h>
 #include <Fonts/FreeSerif9pt7b.h>
 #include <Fonts/FreeMono9pt7b.h>
-// I2S driver: the new ESP-IDF 5 driver (core 3.x, desktop IDE) or the legacy
-// driver (core 2.x, used by the Arduino Cloud online editor). Chosen automatically.
+#include <Fonts/FreeSansBold18pt7b.h>   // large time on the home screen
+#include <Fonts/FreeSansBold24pt7b.h>   // extra large time on the clock screen
+// I2S driver: ESP-IDF 5 driver on core 3.x, legacy driver on core 2.x
 #include "esp_idf_version.h"
 #if ESP_IDF_VERSION_MAJOR >= 5
   #define USE_NEW_I2S 1
@@ -76,40 +53,66 @@
   #define USE_NEW_I2S 0
   #include "driver/i2s.h"
 #endif
-#include "soc/gpio_struct.h"
+#include "soc/gpio_reg.h"
 
 #define FW_VERSION  "0.1"
-#define FW_DESIGNER "Ro-Han G."
 
 // =====================================================================
 //                          TUNABLE SETTINGS
 // =====================================================================
 
-// ---------- Debug ----------
-#define DEBUG 1                                 // 1 = print sound data + events
-const uint32_t DEBUG_INTERVAL_MS = 100;
-
+// ---------- Power / performance ----------
+const uint32_t CPU_MHZ       = 160;   // 80 saves battery (WiFi needs at least 80); the S3 can also run 240
+const uint32_t IDLE_YIELD_MS = 1;     // No-WiFi mode: give the CPU back this long per loop
 // ---------- Pins ----------
-#define LED_DATA_PIN  3
+#define LED_DATA_PIN  4         // main LED strip
 #define NUM_LEDS      30        // number of LEDs on your strip
-#define I2S_WS_PIN    4
-#define I2S_SCK_PIN   5
-#define I2S_SD_PIN    6
+#define I2S_WS_PIN    5
+#define I2S_SCK_PIN   6
+#define I2S_SD_PIN    7
 #define OLED_SDA_PIN  8
 #define OLED_SCL_PIN  9
-#define ENC_CLK_PIN   0
-#define ENC_DT_PIN    1
-#define ENC_SW_PIN    7
+#define ENC_CLK_PIN   10
+#define ENC_DT_PIN    11
+#define ENC_SW_PIN    12
+#define BATT_PIN      1         // ADC1 ch 0 on the S3, not a strapping pin
+// ---------- Battery (3S pack, 12.6 V full) ----------
+const float    R1               = 100000.0; // battery + to GPIO1
+const float    R2               = 22000.0;  // GPIO1 to GND
+const int      NUM_SAMPLES      = 32;       // ADC readings averaged per update
+const float    CALIBRATION      = 0.745;    // default factor; the menu / dashboard value overrides it
+const float    BATT_DIVIDER     = (R1 + R2) / R2;   // = 5.545, 12.60 V battery -> 2.27 V on the pin
+const uint32_t BATT_READ_MS     = 2000;    // how often the battery is read
+const float    BATT_SMOOTHING   = 0.2f;     // 0..1, lower = steadier value
+const float    BATT_PRESENT_MIN = 8.0f;     // below this: no battery connected
+const uint8_t  BATT_LOW_PCT     = 20;       // "Low" warning at or below this
+
+// ---------- Battery calibration with the knob (menu "Battery cal") ----------
+// CALIBRATION above is the default; a value set in the menu is saved and wins.
+const int      CAL_MIN_MILLI    = 300;      // 0.300 lowest factor
+const int      CAL_MAX_MILLI    = 2000;     // 2.000 highest factor
+const int      CAL_FAST_STEPS   = 3;        // this many clicks in one go = fast turn
+const int      CAL_FAST_MULT    = 10;       // fast turn: 0.010 per click instead of 0.001
 
 // ---------- OLED ----------
 #define OLED_WIDTH    128
 #define OLED_HEIGHT   64
 #define OLED_ADDR     0x3C      // most 0.96" SSD1306 modules; some use 0x3D
-const uint32_t OLED_I2C_HZ      = 400000;
-const uint32_t OLED_REFRESH_MS  = 1000;   // redraw rate for live values (countdowns)
+const uint32_t OLED_I2C_HZ      = 400000; // many SSD1306 modules also run at 800000 (faster redraws)
+const uint32_t OLED_REFRESH_MS  = 1000;   // redraw rate for live values (countdowns, clock)
+const uint32_t OLED_TICK_CHECK_MS = 50;   // how often live screens are checked for changes
 const uint32_t NOTE_PAGE_MS     = 3000;   // long notes flip pages this often
 const uint32_t MESSAGE_MS       = 1600;   // short confirmation messages
 const uint16_t NOTE_IDLE_DEFAULT_S = 20;  // show note after the knob is idle this long
+
+// ---------- Clock (date + time from NTP, needs WiFi) ----------
+// POSIX time zone string. India: "IST-5:30"   UK: "GMT0BST,M3.5.0/1,M10.5.0"
+// Central Europe: "CET-1CEST,M3.5.0,M10.5.0/3"   US East: "EST5EDT,M3.2.0,M11.1.0"
+const char*    TZ_INFO          = "IST-5:30";
+const char*    NTP_SERVER_1     = "pool.ntp.org";
+const char*    NTP_SERVER_2     = "time.google.com";
+const bool     CLOCK_24H        = false;          // false = 12 hour clock with AM / PM
+const time_t   TIME_VALID_AFTER = 1704067200;     // 1 Jan 2024: anything earlier = not synced yet
 
 // ---------- Rotary encoder ----------
 const int      ENC_STEPS_PER_DETENT = 4;      // most KY-040 knobs: 4 (try 2 if it skips)
@@ -119,12 +122,14 @@ const uint32_t BTN_DEBOUNCE_MS      = 30;
 const uint32_t BTN_LONG_PRESS_MS    = 700;    // long press = home screen
 
 // ---------- WiFi ----------
-const char*        AP_SSID          = "ESP32C3-Setup";
+const char*        AP_SSID          = "LAMP WIFI SETUP";
 const char*        AP_PASSWORD      = "";                 // "" = open, or min. 8 chars
-const char*        HOSTNAME         = "esp32led";         // http://esp32led.local
-const wifi_power_t TX_POWER         = WIFI_POWER_8_5dBm;  // reduced TX power
+const char*        HOSTNAME         = "LAMP";               // http://lamp.local
+const wifi_power_t TX_POWER         = WIFI_POWER_19_5dBm;  // reduced TX power (raise it if the signal is weak)
 const uint32_t     CONNECT_TIMEOUT  = 12000;              // per saved network
-const uint32_t     PORTAL_TIMEOUT   = 5UL * 60UL * 1000UL;
+const uint32_t     PORTAL_TIMEOUT   = 5UL * 60UL * 1000UL;  // setup chosen in the menu / no saved WiFi
+const uint32_t     PORTAL_RETRY_TIMEOUT = 90UL * 1000UL;    // saved WiFi not found: portal for 1.5 min,
+                                                            // then No-WiFi mode to save power
 const int          MAX_SAVED_WIFI   = 5;
 
 // ---------- Microphone / audio ----------
@@ -137,16 +142,55 @@ const int      BASS_LP_SHIFT       = 4;       // ~150 Hz top of bass band
 const int      BASS_HP_SHIFT       = 6;       // ~40 Hz bottom of bass band
 const int      DC_SHIFT            = 9;
 
-// ---------- Beat detection (Music mode) ----------
-const float    BEAT_THRESHOLD_MULT = 1.5f;
-const uint16_t BEAT_MIN_BASS_LEVEL = 120;
-const uint32_t BEAT_MIN_GAP_MS     = 250;
-const int      BEAT_HISTORY_FRAMES = 125;     // 1 s rolling average
-const uint32_t BEAT_FLASH_HOLD_MS  = 40;
-const uint32_t BEAT_FADE_MS        = 350;
-const uint8_t  MUSIC_BASE_LEVEL    = 0;
+// ---------- Drum detection (Music mode) ----------
+// Three frequency bands are watched separately:
+//   LOW  40-150 Hz    kick drum, beatbox "b", sub bass / dubstep wobble
+//   MID  200-1500 Hz  snare body, beatbox "k" / "pf"
+//   HIGH 4-8 kHz      hi-hat, snare rattle, beatbox "ts"
+const float    MID_LOW_HZ          = 200.0f;
+const float    MID_HIGH_HZ         = 1500.0f;
+const float    HIGH_HZ             = 4000.0f;
+const int      BEAT_HISTORY_FRAMES = 125;     // 1 s rolling average (kick band)
+const float    DRUM_AVG_RATE       = 0.01f;   // mid / high average, about 1 s
 
-// ---------- Clap detection (Auto + No-WiFi mode) ----------
+// Kick: sudden jump in the LOW band
+const float    KICK_MULT         = 1.5f;      // x the 1 s average
+const float    KICK_RISE         = 1.2f;      // x the previous 8 ms frame
+const uint16_t KICK_MIN_LEVEL    = 120;
+const uint32_t KICK_GAP_MS       = 200;
+// Snare: jump in MID together with a noise burst in HIGH
+const float    SNARE_MULT        = 1.8f;
+const float    SNARE_RISE        = 1.3f;
+const float    SNARE_NOISE_MULT  = 1.4f;      // HIGH must be this far above its average
+const float    SNARE_SOLO_MULT   = 3.0f;      // ...or MID alone this far above its average
+const uint16_t SNARE_MIN_LEVEL   = 150;
+const uint32_t SNARE_GAP_MS      = 150;
+// Hi-hat: jump in HIGH without a MID jump
+const float    HAT_MULT          = 2.0f;
+const float    HAT_RISE          = 1.5f;
+const uint16_t HAT_MIN_LEVEL     = 60;
+const uint32_t HAT_GAP_MS        = 70;
+// Wobble / sustained bass: LOW band stays loud for a while
+const uint16_t WOBBLE_MIN_LEVEL  = 150;
+const uint16_t WOBBLE_FULL_LEVEL = 1200;
+const uint32_t WOBBLE_HOLD_MS    = 300;
+
+// Light reaction
+const uint32_t KICK_HOLD_MS      = 40;
+const uint32_t KICK_FADE_MS      = 300;
+const uint32_t SNARE_SPREAD_MS   = 120;       // burst reaches the strip ends this fast
+const uint32_t SNARE_FADE_MS     = 260;
+const uint32_t HAT_FADE_MS       = 90;
+const int      HAT_SPARKS        = 3;         // pixels lit per hi-hat
+const uint8_t  WOBBLE_MAX_GLOW   = 110;       // kept below the kick flash
+const uint8_t  MUSIC_BASE_LEVEL  = 0;
+// Colours (the kick uses the colour chosen in the app or with the knob)
+const uint8_t  SNARE_RGB[3]  = { 0,   200, 255 };   // cyan
+const uint8_t  HAT_RGB[3]    = { 255, 255, 255 };   // white
+const uint8_t  WOBBLE_RGB[3] = { 150, 0,   255 };   // purple
+
+// ---------- Clap detection (Auto + No-WiFi mode, when switched on in the menu) ----------
+const bool     CLAP_DEFAULT_ON         = false;   // first boot: double clap off
 const uint16_t CLAP_THRESHOLD          = 1500;
 const float    CLAP_FLOOR_RATIO        = 4.0f;
 const float    CLAP_RISE_RATIO         = 3.0f;
@@ -162,15 +206,19 @@ const uint32_t SAVE_DELAY_MS = 3000;
 const byte DNS_PORT = 53;
 
 // =====================================================================
-//     TYPES  (all declared before the first function: the Arduino IDE
-//     inserts automatic prototypes above the first function)
+//   Types (kept above the first function for the Arduino IDE prototypes)
 // =====================================================================
 enum Mode : uint8_t { M_OFF, M_COLOR, M_WARM, M_COLD, M_WHITE, M_RAINBOW, M_BLINK, M_MUSIC, M_COUNT };
 enum SysMode : uint8_t { SYS_AUTO, SYS_MUSIC, SYS_NOWIFI };
 enum ClapState : uint8_t { CLAP_IDLE, CLAP_SPIKE, CLAP_TOO_LONG };
 enum Screen : uint8_t {
   SCR_HOME, SCR_NOTE, SCR_MENU, SCR_BRIGHTNESS, SCR_COLOUR, SCR_ON_DELAY, SCR_OFF_DELAY,
-  SCR_WIFI_INFO, SCR_SAVED_WIFI, SCR_WIFI_ACTION, SCR_ABOUT, SCR_MESSAGE
+  SCR_WIFI_INFO, SCR_SAVED_WIFI, SCR_WIFI_ACTION, SCR_BATTERY, SCR_ABOUT, SCR_MESSAGE, SCR_CLOCK, SCR_BATT_CAL
+};
+// Main menu entries, in the order they are shown
+enum MenuItem : uint8_t {
+  MI_LIGHT, MI_BRIGHTNESS, MI_COLOUR, MI_ON_DELAY, MI_OFF_DELAY, MI_CLOCK, MI_CLAP,
+  MI_WIFI_INFO, MI_SAVED_WIFI, MI_BATTERY, MI_BATT_CAL, MI_ABOUT, MI_COUNT
 };
 
 struct __attribute__((packed)) LedSettings {
@@ -190,6 +238,8 @@ struct __attribute__((packed)) LedColour {   // last colour + brightness (defaul
 };
 
 struct DelayTimer { bool active = false; uint32_t end = 0; uint32_t total = 0; };
+
+struct DrumHit { bool seen = false; uint32_t at = 0; };
 
 struct ColourPreset { const char* name; uint8_t mode; uint8_t r, g, b; };
 
@@ -234,21 +284,28 @@ const int NUM_FONTS = sizeof(NOTE_FONTS) / sizeof(NOTE_FONTS[0]);
 const uint16_t DELAY_STEPS[] = { 0, 1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720 };
 const int NUM_DELAY_STEPS = sizeof(DELAY_STEPS) / sizeof(DELAY_STEPS[0]);
 
-const char* MENU_ITEMS[] = { "Light", "Brightness", "Colour", "On delay", "Off delay", "WiFi details", "Saved WiFi", "About" };
-const int MENU_COUNT = sizeof(MENU_ITEMS) / sizeof(MENU_ITEMS[0]);
+const char* MENU_ITEMS[MI_COUNT] = {
+  "Light", "Brightness", "Colour", "On delay", "Off delay", "Clock", "Double clap",
+  "WiFi details", "Saved WiFi", "Battery", "Battery cal", "About"
+};
+const int MENU_COUNT = MI_COUNT;
+
+// Changes with every build, so browsers re-download the dashboard after a flash
+const char PAGE_ETAG[] = "\"" FW_VERSION "-" __DATE__ "-" __TIME__ "\"";
 
 // =====================================================================
 //                              Objects
 // =====================================================================
+// LED strip on LED_DATA_PIN
 Adafruit_NeoPixel strip(NUM_LEDS, LED_DATA_PIN, NEO_GRB + NEO_KHZ800);
-Adafruit_SSD1306  oled(OLED_WIDTH, OLED_HEIGHT, &Wire, -1);
+
+// Keeps the I2C clock at OLED_I2C_HZ after each transfer
+Adafruit_SSD1306  oled(OLED_WIDTH, OLED_HEIGHT, &Wire, -1, OLED_I2C_HZ, OLED_I2C_HZ);
 WebServer   server(80);
 DNSServer   dnsServer;
 Preferences prefs;
 IPAddress   apIP(192, 168, 4, 1);
 IPAddress   netMsk(255, 255, 255, 0);
-
-#define DBG(...) do { if (DEBUG) Serial.printf(__VA_ARGS__); } while (0)
 
 // =====================================================================
 //                              Globals
@@ -260,6 +317,7 @@ DelayTimer  onTimer, offTimer;
 bool     needsRender = true;
 bool     savePending = false;
 uint32_t lastChange  = 0;
+bool     clapEnabled = CLAP_DEFAULT_ON;   // double clap on / off (menu, saved in flash)
 
 // WiFi
 String   wifiSsid[MAX_SAVED_WIFI], wifiPass[MAX_SAVED_WIFI];
@@ -267,8 +325,15 @@ int      wifiCount = 0;
 String   preferredSsid, connectedSsid, networkListHtml;
 bool     portalActive = false, noWifiMode = false, portalOnce = false;
 uint32_t portalStart  = 0;
+uint32_t portalTimeoutMs = PORTAL_TIMEOUT;   // how long this portal stays open with no phone joined
+bool     portalAfterFail = false;            // true = opened because the saved WiFi could not be joined
 bool     restartPending = false, offlinePending = false;
 uint32_t pendingAt = 0;
+
+// Clock
+bool     ntpStarted    = false;
+int      clockShownMin = -1;      // minute shown by the last OLED redraw (-1 = no time)
+time_t   clockShownTime = 0;      // second shown by the last OLED redraw
 
 // OLED note
 String   noteText  = "Hello";
@@ -291,6 +356,7 @@ Screen   screen = SCR_HOME, msgReturn = SCR_MENU;
 String   msgLine1, msgLine2;
 int      menuSel = 0, listSel = 0, listTop = 0, overLeft = 0;
 int      editPct = 50, editIndex = 0, wifiSel = 0;
+int      editCalMilli = 1000;   // battery factor being edited, x 1000
 
 // Encoder (updated in the interrupt)
 volatile int32_t encRaw   = 0;
@@ -302,18 +368,18 @@ int32_t encUsed = 0;
 // =====================================================================
 bool isSolidMode(uint8_t m) { return m == M_COLOR || m == M_WARM || m == M_COLD || m == M_WHITE; }
 
+// Single-evaluation clamp to the signed 16-bit audio range
+static inline int32_t clamp16(int32_t v) { return v > 32767 ? 32767 : (v < -32767 ? -32767 : v); }
+
 SysMode sysMode() {
   if (noWifiMode || portalActive) return SYS_NOWIFI;
   return st.mode == M_MUSIC ? SYS_MUSIC : SYS_AUTO;
 }
 
-void setReducedTxPower() {
-  WiFi.setTxPower(TX_POWER);
-  Serial.printf("TX power: %.1f dBm\n", (int)WiFi.getTxPower() / 4.0f);
-}
+void setReducedTxPower() { WiFi.setTxPower(TX_POWER); }
 
 String htmlEscape(const String& s) {
-  String o; o.reserve(s.length());
+  String o; o.reserve(s.length() + 16);
   for (char c : s) {
     switch (c) {
       case '&': o += F("&amp;"); break;  case '<': o += F("&lt;"); break;
@@ -355,7 +421,7 @@ void setMode(uint8_t m) {
 void markChanged() { needsRender = true; savePending = true; lastChange = millis(); oledDirty = true; }
 
 void togglePower() {
-  setMode(st.mode == M_OFF ? st.lastMode : M_OFF);
+  setMode(st.mode == M_OFF ? st.lastMode : (uint8_t)M_OFF);
   markChanged();
 }
 
@@ -374,19 +440,11 @@ String formatMinutes(uint32_t m) {
 }
 
 String formatCountdown(uint32_t s) {
-  char buf[12];
-  if (s >= 3600) snprintf(buf, sizeof(buf), "%lu:%02lu:%02lu", s / 3600, (s % 3600) / 60, s % 60);
-  else           snprintf(buf, sizeof(buf), "%lu:%02lu", s / 60, s % 60);
+  char buf[16];
+  if (s >= 3600) snprintf(buf, sizeof(buf), "%lu:%02lu:%02lu",
+                          (unsigned long)(s / 3600), (unsigned long)((s % 3600) / 60), (unsigned long)(s % 60));
+  else           snprintf(buf, sizeof(buf), "%lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
   return String(buf);
-}
-
-String currentColourName() {
-  if (st.mode == M_WARM)  return "Warm white";
-  if (st.mode == M_COLD)  return "Cold white";
-  if (st.mode == M_WHITE) return "White";
-  for (int i = 3; i < NUM_PRESETS; i++)
-    if (PRESETS[i].r == col.r && PRESETS[i].g == col.g && PRESETS[i].b == col.b) return PRESETS[i].name;
-  return "Custom";
 }
 
 int currentPresetIndex() {
@@ -431,13 +489,129 @@ void updateTimers(uint32_t now) {
   if (offTimer.active && (int32_t)(now - offTimer.end) >= 0) {
     offTimer.active = false;
     setMode(M_OFF); markChanged();
-    Serial.println("Off delay finished: light off");
   }
   if (onTimer.active && (int32_t)(now - onTimer.end) >= 0) {
     onTimer.active = false;
     if (st.mode == M_OFF) { setMode(st.lastMode); markChanged(); }
-    Serial.println("On delay finished: light on");
   }
+}
+
+// =====================================================================
+//                    Clock (date + time over NTP)
+// =====================================================================
+// Time zone is set at boot; NTP keeps the clock synced in the background while WiFi is up
+void initClock() {
+  setenv("TZ", TZ_INFO, 1);
+  tzset();
+}
+
+void startNtp() {
+  if (ntpStarted) return;
+  configTzTime(TZ_INFO, NTP_SERVER_1, NTP_SERVER_2);   // non-blocking, runs in the background
+  ntpStarted = true;
+}
+
+// Fills t with the local time. false = not synced yet.
+bool getNow(struct tm& t) {
+  time_t now = time(nullptr);
+  if (now <= TIME_VALID_AFTER) return false;
+  localtime_r(&now, &t);
+  return true;
+}
+
+int currentMinute() { struct tm t; return getNow(t) ? t.tm_min : -1; }
+
+// "14:05" (24 h) or "2:05" (12 h)
+String clockHM(const struct tm& t) {
+  char b[8];
+  if (CLOCK_24H) snprintf(b, sizeof(b), "%02d:%02d", t.tm_hour, t.tm_min);
+  else           snprintf(b, sizeof(b), "%d:%02d", t.tm_hour % 12 == 0 ? 12 : t.tm_hour % 12, t.tm_min);
+  return String(b);
+}
+
+const char* clockAmPm(const struct tm& t) { return t.tm_hour < 12 ? "AM" : "PM"; }
+
+// "14:05" or "2:05 PM"
+String clockShort(const struct tm& t) {
+  return CLOCK_24H ? clockHM(t) : clockHM(t) + " " + clockAmPm(t);
+}
+
+// "Fri 30 Oct"
+String dateShort(const struct tm& t) {
+  char b[12]; strftime(b, sizeof(b), "%a %d %b", &t); return String(b);
+}
+
+// =====================================================================
+//                      Battery voltage (ADC)
+// =====================================================================
+float   battV   = -1;       // smoothed battery voltage, -1 = not read yet
+float   battCal = CALIBRATION;   // active calibration factor (menu, saved in flash)
+uint8_t battPct = 0;
+bool    battOk  = false;    // false = no battery detected on the divider
+// 3S Li-ion / LiPo pack: resting voltage -> percent, from high to low
+const float BATT_CURVE[][2] = {
+  { 12.30f, 100 }, { 12.10f, 90 }, { 12.00f, 80 }, { 11.76f, 70 }, { 11.61f, 60 }, { 11.46f, 50 },
+  { 11.37f, 40 },  { 11.31f, 30 }, { 11.22f, 20 }, { 11.04f, 10 }, { 10.35f, 5 },  { 9.90f, 0 },
+};
+const int BATT_CURVE_N = sizeof(BATT_CURVE) / sizeof(BATT_CURVE[0]);
+
+uint8_t batteryPercent(float v) {
+  if (v >= BATT_CURVE[0][0]) return 100;
+  for (int i = 1; i < BATT_CURVE_N; i++) {
+    if (v >= BATT_CURVE[i][0]) {
+      float v1 = BATT_CURVE[i][0], v2 = BATT_CURVE[i - 1][0];
+      float p1 = BATT_CURVE[i][1], p2 = BATT_CURVE[i - 1][1];
+      return (uint8_t)(p1 + (v - v1) * (p2 - p1) / (v2 - v1) + 0.5f);
+    }
+  }
+  return 0;
+}
+
+// Averaged analog read, converted to the battery voltage
+float readBatteryVoltage() {
+  uint32_t mv = 0;
+  for (int i = 0; i < NUM_SAMPLES; i++) mv += analogReadMilliVolts(BATT_PIN);
+  float pinV = (mv / (float)NUM_SAMPLES) * 0.001f;
+  return pinV * BATT_DIVIDER * battCal;
+}
+
+// Loads the factor saved from the menu (falls back to CALIBRATION)
+void loadBatteryCal() {
+  prefs.begin("batt", true);
+  float c = prefs.isKey("cal") ? prefs.getFloat("cal", CALIBRATION) : CALIBRATION;
+  prefs.end();
+  int m = (int)lroundf(c * 1000.0f);
+  battCal = (m >= CAL_MIN_MILLI && m <= CAL_MAX_MILLI) ? c : CALIBRATION;
+}
+
+// Applies and saves a new factor; the shown voltage is rescaled at once
+void setBatteryCal(float c) {
+  if (battV > 0 && battCal > 0) battV = battV / battCal * c;
+  battCal = c;
+  prefs.begin("batt", false); prefs.putFloat("cal", c); prefs.end();
+  battOk  = battV >= BATT_PRESENT_MIN;
+  battPct = battOk ? batteryPercent(battV) : 0;
+  oledDirty = true;
+}
+
+void initBattery() {
+  loadBatteryCal();
+  analogReadResolution(12);
+  analogSetPinAttenuation(BATT_PIN, ADC_11db);   // 0 to about 3.1 V on the pin
+}
+
+void updateBattery(uint32_t now) {
+  static uint32_t lastRead = 0;
+  if (battV >= 0 && now - lastRead < BATT_READ_MS) return;
+  lastRead = now;
+  float v = readBatteryVoltage();
+  bool ok = v >= BATT_PRESENT_MIN;
+  if (!ok)                battV = v;                               // no battery: no smoothing
+  else if (battV < BATT_PRESENT_MIN) battV = v;                    // first reading
+  else                    battV += (v - battV) * BATT_SMOOTHING;
+  uint8_t p = ok ? batteryPercent(battV) : 0;
+  if (ok != battOk || p != battPct) oledDirty = true;
+  battOk = ok; battPct = p;
 }
 
 // =====================================================================
@@ -496,7 +670,6 @@ void addNetwork(const String& ssid, const String& pass) {
   wifiSsid[i] = ssid; wifiPass[i] = pass;
   saveNetworks();
   setWifiFlag("nowifi", false);
-  Serial.printf("Saved WiFi network: %s\n", ssid.c_str());
 }
 
 void forgetNetwork(const String& ssid) {
@@ -506,7 +679,6 @@ void forgetNetwork(const String& ssid) {
   wifiCount--;
   if (preferredSsid == ssid) preferredSsid = "";
   saveNetworks();
-  Serial.printf("Forgot WiFi network: %s\n", ssid.c_str());
 }
 
 void forgetAllNetworks() { prefs.begin("wifi", false); prefs.clear(); prefs.end(); wifiCount = 0; }
@@ -515,6 +687,7 @@ void loadLedState() {
   prefs.begin("led", true);
   if (prefs.getBytesLength("set") == sizeof(LedSettings))  prefs.getBytes("set", &st, sizeof(LedSettings));
   if (prefs.getBytesLength("colour") == sizeof(LedColour)) prefs.getBytes("colour", &col, sizeof(LedColour));
+  clapEnabled = prefs.isKey("clap") ? prefs.getBool("clap", CLAP_DEFAULT_ON) : CLAP_DEFAULT_ON;
   prefs.end();
   if (st.mode >= M_COUNT) st.mode = M_COLOR;
   if (st.lastMode >= M_COUNT || st.lastMode == M_OFF) st.lastMode = M_COLOR;
@@ -523,21 +696,27 @@ void loadLedState() {
   savedSt = st; savedCol = col;
 }
 
+// Stored in its own key so older saved light settings still load
+void saveClapSetting() { prefs.begin("led", false); prefs.putBool("clap", clapEnabled); prefs.end(); }
+
 // Writes only the parts that really changed (protects the flash)
 void saveIfChanged() {
   if (memcmp(&col, &savedCol, sizeof(LedColour)) != 0) {
     prefs.begin("led", false); prefs.putBytes("colour", &col, sizeof(LedColour)); prefs.end();
     savedCol = col;
-    DBG("Colour saved: R%u G%u B%u, brightness %u\n", col.r, col.g, col.b, col.bri);
   }
   if (memcmp(&st, &savedSt, sizeof(LedSettings)) != 0) {
     prefs.begin("led", false); prefs.putBytes("set", &st, sizeof(LedSettings)); prefs.end();
     savedSt = st;
-    DBG("Light settings saved\n");
   }
 }
 
-void loadImage();
+void loadImage() {
+  prefs.begin("oled", true);
+  imgOn = prefs.getBytesLength("img") == IMG_BYTES && prefs.getBytes("img", imgBits, IMG_BYTES) == IMG_BYTES;
+  prefs.end();
+}
+
 void loadNote() {
   prefs.begin("oled", true);
   noteText  = prefs.getString("text", "Hello");
@@ -549,12 +728,6 @@ void loadNote() {
   if (noteIdleS < 5) noteIdleS = NOTE_IDLE_DEFAULT_S;
   noteWrapDirty = true;
   loadImage();
-}
-
-void loadImage() {
-  prefs.begin("oled", true);
-  imgOn = prefs.getBytesLength("img") == IMG_BYTES && prefs.getBytes("img", imgBits, IMG_BYTES) == IMG_BYTES;
-  prefs.end();
 }
 
 void saveImage() {
@@ -575,7 +748,7 @@ void saveNote() {
 
 // Only characters the OLED fonts can draw (printable ASCII + line breaks)
 String sanitizeNote(const String& in) {
-  String o;
+  String o; o.reserve(min((int)in.length(), 120));
   for (char c : in) {
     if (c == '\r') continue;
     if (c == '\n' || (c >= 0x20 && c <= 0x7E)) o += c;
@@ -602,8 +775,18 @@ uint32_t bassHistory[BEAT_HISTORY_FRAMES];
 uint64_t bassHistorySum = 0;
 int      bassHistoryIdx = 0, bassHistoryCount = 0;
 
-uint32_t lastBeatAt = 0;
-bool     beatSeen   = false;
+// Extra bands for drum detection (integer one-pole filters, Q15 coefficients)
+int32_t  coefMidHi = 0, coefMidLo = 0, coefHigh = 0;
+int32_t  midLpA = 0, midLpB = 0, highLp = 0;
+uint64_t midSumSq = 0, highSumSq = 0;
+uint16_t midLevel = 0, highLevel = 0;
+uint32_t midEnergy = 0, highEnergy = 0;
+float    midAvgEnergy = 0, highAvgEnergy = 0;
+uint32_t prevBassE = 0, prevMidE = 0, prevHighE = 0;
+float    bassEnv = 0;
+uint32_t bassSustainSince = 0;
+bool     wobbleActive = false;
+DrumHit  kickHit, snareHit, hatHit;
 
 ClapState clapState = CLAP_IDLE;
 uint32_t spikeStart = 0;
@@ -672,33 +855,81 @@ size_t readMic(int32_t* buf, size_t bytes) {
 
 void resetClapDetector() { clapState = CLAP_IDLE; clapCount = 0; clapSequenceRejected = false; }
 
-// Beat = bass energy of this 8 ms frame > rolling 1 s average x multiplier
-void detectBeat(uint32_t now) {
-  if (bassLevel >= BEAT_MIN_BASS_LEVEL &&
-      bassEnergy > bassAvgEnergy * BEAT_THRESHOLD_MULT &&
-      (!beatSeen || now - lastBeatAt >= BEAT_MIN_GAP_MS)) {
-    lastBeatAt = now; beatSeen = true;
-    DBG(">> BEAT  bass:%u avg:%u\n", bassLevel, (unsigned)sqrtf((float)bassAvgEnergy));
+// Menu option: double clap on / off. Saved right away (changed rarely).
+void setClapEnabled(bool on) {
+  clapEnabled = on;
+  resetClapDetector();
+  saveClapSetting();
+  oledDirty = true;
+}
+
+// Q15 coefficient of a one-pole low-pass with cutoff fc
+int32_t onePoleCoef(float fc) { return (int32_t)((1.0f - expf(-2.0f * PI * fc / SAMPLE_RATE)) * 32768.0f); }
+
+void initBandFilters() {
+  coefMidHi = onePoleCoef(MID_HIGH_HZ);
+  coefMidLo = onePoleCoef(MID_LOW_HZ);
+  coefHigh  = onePoleCoef(HIGH_HZ);
+}
+
+void resetDrums() {
+  kickHit = DrumHit(); snareHit = DrumHit(); hatHit = DrumHit();
+  wobbleActive = false; bassSustainSince = 0;
+}
+
+bool gapOk(const DrumHit& h, uint32_t now, uint32_t gap) { return !h.seen || now - h.at >= gap; }
+void fireHit(DrumHit& h, uint32_t now) { h.seen = true; h.at = now; }
+
+// Every 8 ms frame: a band "hits" when its energy jumps above its own ~1 s
+// average AND above the previous frame (fast attack, not a held note).
+void detectDrums(uint32_t now) {
+  bool kick = bassLevel >= KICK_MIN_LEVEL &&
+              bassEnergy > bassAvgEnergy * KICK_MULT &&
+              bassEnergy > prevBassE * KICK_RISE;
+  bool midJump = midLevel >= SNARE_MIN_LEVEL &&
+                 midEnergy > midAvgEnergy * SNARE_MULT &&
+                 midEnergy > prevMidE * SNARE_RISE;
+  bool highJump = highLevel >= HAT_MIN_LEVEL &&
+                  highEnergy > highAvgEnergy * HAT_MULT &&
+                  highEnergy > prevHighE * HAT_RISE;
+  bool highNoise = highEnergy > highAvgEnergy * SNARE_NOISE_MULT;
+
+  if (kick && gapOk(kickHit, now, KICK_GAP_MS)) {
+    fireHit(kickHit, now);
   }
+
+  // Snare = body (mid) + rattle (high). A kick's click alone is not a snare.
+  bool snare = midJump && (highNoise || (!kick && midEnergy > midAvgEnergy * SNARE_SOLO_MULT));
+  if (snare) {
+    if (gapOk(snareHit, now, SNARE_GAP_MS)) {
+      fireHit(snareHit, now);
+    }
+  } else if (highJump && !midJump && gapOk(hatHit, now, HAT_GAP_MS)) {
+    fireHit(hatHit, now);
+  }
+
+  // Sustained bass (dubstep wobble, long 808 notes)
+  if (bassEnv >= WOBBLE_MIN_LEVEL) { if (!bassSustainSince) bassSustainSince = now ? now : 1; }
+  else bassSustainSince = 0;
+  bool w = bassSustainSince && now - bassSustainSince >= WOBBLE_HOLD_MS;
+  wobbleActive = w;
 }
 
 void toggleLightByClap() {
   if (st.mode != M_OFF) setMode(M_OFF);
   else                  setMode(st.lastSolid);     // on with the last colour
   markChanged();
-  DBG(">> Light turned %s by double clap\n", st.mode == M_OFF ? "off" : "on");
 }
 
 void onClap(uint32_t t) {
   if ((int32_t)(t - clapCooldownUntil) < 0) return;
-  DBG(">> CLAP  level:%u\n", spikePeak);
   if (clapSequenceRejected) { lastClapAt = t; return; }
   if (clapCount == 0) { clapCount = 1; lastClapAt = t; return; }
   uint32_t gap = t - lastClapAt;
   if (gap < DOUBLE_CLAP_GAP_MIN_MS) return;
   if (gap > DOUBLE_CLAP_GAP_MAX_MS) { clapCount = 1; lastClapAt = t; return; }
   if (clapCount == 1) { clapCount = 2; lastClapAt = t; }
-  else { clapSequenceRejected = true; clapCount = 0; lastClapAt = t; DBG(">> 3+ claps in a row, ignored\n"); }
+  else { clapSequenceRejected = true; clapCount = 0; lastClapAt = t; }
 }
 
 void updateClapSequence(uint32_t now) {
@@ -706,7 +937,6 @@ void updateClapSequence(uint32_t now) {
   if (now - lastClapAt <= DOUBLE_CLAP_GAP_MAX_MS) return;
   if (clapSequenceRejected) clapSequenceRejected = false;
   else if (clapCount == 2) {
-    DBG(">> DOUBLE CLAP\n");
     clapCooldownUntil = now + DOUBLE_CLAP_COOLDOWN_MS;
     toggleLightByClap();
   }
@@ -749,15 +979,25 @@ void onAudioFrame() {
   bassEnergy    = (uint32_t)(bassSumSq / AUDIO_FRAME_SAMPLES);
   bassLevel     = (uint16_t)sqrtf((float)bassEnergy);
   bassAvgEnergy = bassHistoryCount ? (uint32_t)(bassHistorySum / bassHistoryCount) : bassEnergy;
+  midEnergy     = (uint32_t)(midSumSq  / AUDIO_FRAME_SAMPLES);
+  highEnergy    = (uint32_t)(highSumSq / AUDIO_FRAME_SAMPLES);
+  midLevel      = (uint16_t)sqrtf((float)midEnergy);
+  highLevel     = (uint16_t)sqrtf((float)highEnergy);
+  // bass envelope: fast attack, slow release (smooths the wobble LFO dips)
+  bassEnv += ((float)bassLevel - bassEnv) * (bassLevel > bassEnv ? 0.5f : 0.05f);
 
-  if (sysMode() == SYS_MUSIC) detectBeat(now);
-  else                        detectClap(now);
+  if (sysMode() == SYS_MUSIC) detectDrums(now);
+  else if (clapEnabled)       detectClap(now);
 
+  // averages are updated after detection, so a hit is compared with the past
   if (bassHistoryCount == BEAT_HISTORY_FRAMES) bassHistorySum -= bassHistory[bassHistoryIdx];
   else bassHistoryCount++;
   bassHistory[bassHistoryIdx] = bassEnergy;
   bassHistorySum += bassEnergy;
-  bassHistoryIdx = (bassHistoryIdx + 1) % BEAT_HISTORY_FRAMES;
+  if (++bassHistoryIdx >= BEAT_HISTORY_FRAMES) bassHistoryIdx = 0;
+  midAvgEnergy  += ((float)midEnergy  - midAvgEnergy)  * DRUM_AVG_RATE;
+  highAvgEnergy += ((float)highEnergy - highAvgEnergy) * DRUM_AVG_RATE;
+  prevBassE = bassEnergy; prevMidE = midEnergy; prevHighE = highEnergy;
 }
 
 // Non-blocking: reads only what the DMA already holds. Integer filters only.
@@ -770,17 +1010,25 @@ void processAudio() {
     for (int i = 0; i < n; i++) {
       int32_t s = i2sBuf[i] >> MIC_SAMPLE_SHIFT;
       dcAcc += (s * 256 - dcAcc) >> DC_SHIFT;
-      int32_t ac = s - (dcAcc >> 8);
-      if (ac > 32767) ac = 32767; else if (ac < -32767) ac = -32767;
+      int32_t ac = clamp16(s - (dcAcc >> 8));
       levelSumSq += (uint32_t)(ac * ac);
       bassLp1 += (ac * 256 - bassLp1) >> BASS_LP_SHIFT;
       bassLp2 += (bassLp1 - bassLp2) >> BASS_LP_SHIFT;
       bassDc  += (bassLp2 - bassDc) >> BASS_HP_SHIFT;
       int32_t bass = (bassLp2 - bassDc) >> 8;
       bassSumSq += (uint32_t)(bass * bass);
+      // MID = LP(1500 Hz) - LP(200 Hz), HIGH = signal - LP(4000 Hz)
+      int32_t x = ac * 256;
+      midLpA += (int32_t)(((int64_t)(x - midLpA) * coefMidHi) >> 15);
+      midLpB += (int32_t)(((int64_t)(x - midLpB) * coefMidLo) >> 15);
+      highLp += (int32_t)(((int64_t)(x - highLp) * coefHigh)  >> 15);
+      int32_t mid  = clamp16((midLpA - midLpB) >> 8);
+      int32_t high = clamp16((x - highLp) >> 8);
+      midSumSq  += (uint32_t)(mid * mid);
+      highSumSq += (uint32_t)(high * high);
       if (++frameSamples >= AUDIO_FRAME_SAMPLES) {
         onAudioFrame();
-        frameSamples = 0; levelSumSq = 0; bassSumSq = 0;
+        frameSamples = 0; levelSumSq = 0; bassSumSq = 0; midSumSq = 0; highSumSq = 0;
       }
     }
     if (n < I2S_READ_SAMPLES) return;
@@ -790,11 +1038,77 @@ void processAudio() {
 // =====================================================================
 //                           LED rendering
 // =====================================================================
+uint8_t  sparkle[NUM_LEDS];
+uint32_t lastHatSpawn = 0;
+float    wobbleGlow   = 0;
+
+// 255 during holdMs, then eases out to 0 over fadeMs
+uint8_t hitEnvelope(const DrumHit& h, uint32_t now, uint32_t holdMs, uint32_t fadeMs) {
+  if (!h.seen) return 0;
+  uint32_t e = now - h.at;
+  if (e < holdMs) return 255;
+  if (e >= holdMs + fadeMs) return 0;
+  uint32_t f = (holdMs + fadeMs - e) * 255 / fadeMs;
+  return f * f / 255;
+}
+
+inline uint8_t clampByte(int v) { return v > 255 ? 255 : (uint8_t)v; }
+
+// Music mode: each element has its own colour and pattern, mixed together
+//   kick   -> whole strip flashes in the chosen colour
+//   snare  -> burst grows from the centre outwards
+//   hi-hat -> a few random pixels sparkle
+//   wobble -> background glow that follows the bass level
+// The frame is only sent to the strip when it differs from the last one.
+void renderMusic(uint32_t now, uint32_t dt, bool force) {
+  uint8_t kickE  = hitEnvelope(kickHit,  now, KICK_HOLD_MS, KICK_FADE_MS);
+  uint8_t snareE = hitEnvelope(snareHit, now, 0, SNARE_FADE_MS);
+  int k = kickE > MUSIC_BASE_LEVEL ? kickE : MUSIC_BASE_LEVEL;
+
+  int target = 0;
+  if (wobbleActive)
+    target = constrain(map((long)bassEnv, WOBBLE_MIN_LEVEL, WOBBLE_FULL_LEVEL, 20, WOBBLE_MAX_GLOW), 0, WOBBLE_MAX_GLOW);
+  wobbleGlow += (target - wobbleGlow) * 0.25f;
+  int glow = (int)wobbleGlow;
+
+  uint32_t dec = dt * 255 / HAT_FADE_MS; if (dec < 1) dec = 1;
+  for (int i = 0; i < NUM_LEDS; i++) sparkle[i] = sparkle[i] > dec ? sparkle[i] - dec : 0;
+  if (hatHit.seen && hatHit.at != lastHatSpawn) {
+    lastHatSpawn = hatHit.at;
+    for (int s = 0; s < HAT_SPARKS; s++) sparkle[random(NUM_LEDS)] = 255;
+  }
+
+  uint32_t se = snareHit.seen ? now - snareHit.at : SNARE_SPREAD_MS;
+  if (se > SNARE_SPREAD_MS) se = SNARE_SPREAD_MS;
+  int reach = 1 + (int)(NUM_LEDS * se / SNARE_SPREAD_MS);   // in half pixels from the centre
+
+  // Parts that are the same for every pixel, computed once per frame
+  const int baseR = col.r * k / 255 + WOBBLE_RGB[0] * glow / 255;
+  const int baseG = col.g * k / 255 + WOBBLE_RGB[1] * glow / 255;
+  const int baseB = col.b * k / 255 + WOBBLE_RGB[2] * glow / 255;
+  const int snR = SNARE_RGB[0] * snareE / 255, snG = SNARE_RGB[1] * snareE / 255, snB = SNARE_RGB[2] * snareE / 255;
+
+  strip.setBrightness(col.bri);
+  for (int i = 0; i < NUM_LEDS; i++) {
+    int r = baseR, g = baseG, b = baseB;
+    if (snareE && abs(2 * i - (NUM_LEDS - 1)) <= reach) { r += snR; g += snG; b += snB; }
+    if (uint8_t sp = sparkle[i]) {
+      r += HAT_RGB[0] * sp / 255; g += HAT_RGB[1] * sp / 255; b += HAT_RGB[2] * sp / 255;
+    }
+    strip.setPixelColor(i, clampByte(r), clampByte(g), clampByte(b));
+  }
+
+  static uint8_t lastPx[NUM_LEDS * 3];
+  const uint8_t* px = strip.getPixels();
+  if (!force && memcmp(px, lastPx, sizeof(lastPx)) == 0) return;   // nothing changed (e.g. silence)
+  memcpy(lastPx, px, sizeof(lastPx));
+  strip.show();
+}
+
 void updateLEDs() {
   static uint32_t lastFrame = 0, lastToggle = 0;
   static uint16_t hue = 0;
   static bool     blinkOn = true;
-  static int      lastMusicLevel = -1;
   uint32_t now = millis();
 
   switch (st.mode) {
@@ -821,32 +1135,18 @@ void updateLEDs() {
       return;
     }
 
-    case M_MUSIC: {     // flash on beat in the selected colour, then ease out
+    case M_MUSIC: {     // kick / snare / hi-hat / wobble, see renderMusic()
       if (now - lastFrame < 10 && !needsRender) return;
+      uint32_t dt = now - lastFrame;
       lastFrame = now;
-      int level = MUSIC_BASE_LEVEL;
-      if (beatSeen) {
-        uint32_t e = now - lastBeatAt;
-        if (e < BEAT_FLASH_HOLD_MS) level = 255;
-        else if (e < BEAT_FLASH_HOLD_MS + BEAT_FADE_MS) {
-          uint32_t f = (BEAT_FLASH_HOLD_MS + BEAT_FADE_MS - e) * 255 / BEAT_FADE_MS;
-          f = f * f / 255;
-          if ((int)f > level) level = f;
-        }
-      }
-      if (level != lastMusicLevel || needsRender) {
-        lastMusicLevel = level;
-        strip.setBrightness(col.bri);
-        strip.fill(strip.Color(col.r * level / 255, col.g * level / 255, col.b * level / 255));
-        strip.show();
-      }
+      renderMusic(now, dt > 100 ? 100 : dt, needsRender);
       needsRender = false;
       return;
     }
 
     default: {
       if (!needsRender) return;
-      needsRender = false; lastMusicLevel = -1;
+      needsRender = false;
       uint32_t c = 0;
       switch (st.mode) {
         case M_COLOR: c = strip.Color(col.r, col.g, col.b); break;
@@ -865,13 +1165,15 @@ void updateLEDs() {
 // =====================================================================
 //                        ROTARY ENCODER + BUTTON
 // =====================================================================
-// Quadrature decoding in the interrupt; reads the GPIO register directly
+// Quadrature decoding in the interrupt; reads the GPIO input register directly.
+// GPIO_IN_REG (input level of GPIO 0-31) works on every Espressif chip and both
+// Arduino core lines, so keep the encoder pins below GPIO32.
 void IRAM_ATTR encoderISR() {
   static const int8_t table[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
-  uint32_t in = GPIO.in.val;
+  uint32_t in = *(volatile uint32_t *)GPIO_IN_REG;
   uint8_t s = (((in >> ENC_CLK_PIN) & 1) << 1) | ((in >> ENC_DT_PIN) & 1);
   encState = ((encState << 2) | s) & 0x0F;
-  encRaw += table[encState];
+  encRaw = encRaw + table[encState];
 }
 
 void initEncoder() {
@@ -926,14 +1228,18 @@ void drawCentered(const String& s, int y) {
   oled.print(s);
 }
 
+// Right-aligned text in the built-in 6 x 8 font (size 1)
+void drawRight(const String& s, int y) {
+  oled.setCursor(OLED_WIDTH - (int)s.length() * 6, y);
+  oled.print(s);
+}
+
 void drawHeader(const String& title, const String& right) {
   oled.setFont(); oled.setTextSize(1); oled.setTextColor(SSD1306_WHITE);
   oled.setCursor(0, 0); oled.print(fitText(title, 21 - right.length() - 1));
-  if (right.length()) { oled.setCursor(OLED_WIDTH - right.length() * 6, 0); oled.print(right); }
+  if (right.length()) drawRight(right, 0);
   oled.drawFastHLine(0, 10, OLED_WIDTH, SSD1306_WHITE);
 }
-
-String lightStatusShort() { return st.mode == M_OFF ? String("Off") : String(brightnessPct()) + "%"; }
 
 // ---- generic list (menu, colours, saved WiFi, actions) ----
 int listCount() {
@@ -962,12 +1268,16 @@ String listLabel(int i) {
 String listValue(int i) {
   if (screen == SCR_MENU) {
     switch (i) {
-      case 0: return st.mode == M_OFF ? "Off" : "On";
-      case 1: return String(brightnessPct()) + "%";
-      case 3: return onTimer.active  ? String((timerLeftS(onTimer)  + 59) / 60) + "m" : "Off";
-      case 4: return offTimer.active ? String((timerLeftS(offTimer) + 59) / 60) + "m" : "Off";
-      case 6: return String(wifiCount);
-      case 7: return "v" FW_VERSION;
+      case MI_LIGHT:      return st.mode == M_OFF ? "Off" : "On";
+      case MI_BRIGHTNESS: return String(brightnessPct()) + "%";
+      case MI_ON_DELAY:   return onTimer.active  ? String((timerLeftS(onTimer)  + 59) / 60) + "m" : "Off";
+      case MI_OFF_DELAY:  return offTimer.active ? String((timerLeftS(offTimer) + 59) / 60) + "m" : "Off";
+      case MI_CLOCK:      { struct tm t; return getNow(t) ? clockShort(t) : String("--:--"); }
+      case MI_CLAP:       return clapEnabled ? "On" : "Off";
+      case MI_SAVED_WIFI: return String(wifiCount);
+      case MI_BATTERY:    return battOk ? String(battPct) + "%" : String("--");
+      case MI_BATT_CAL:   return String(battCal, 3);
+      case MI_ABOUT:      return "v" FW_VERSION;
     }
   }
   if (screen == SCR_COLOUR && i == currentPresetIndex()) return "*";
@@ -1001,33 +1311,124 @@ void drawList(const String& title) {
   }
 }
 
-// ---- home screen: network name + IP ----
+// ---- home screen: large time + date, network status, battery percent ----
+// Small battery icon (12 x 7 px) filled to the current percent
+void drawBatteryIcon(int x, int y) {
+  oled.drawRect(x, y, 10, 7, SSD1306_WHITE);
+  oled.fillRect(x + 10, y + 2, 2, 3, SSD1306_WHITE);
+  if (battOk) oled.fillRect(x + 2, y + 2, (6 * battPct + 50) / 100, 3, SSD1306_WHITE);
+}
+
+// WiFi signal icon (11 x 7 px): 1-4 bars, 0 = not connected (shows a cross)
+void drawWifiIcon(int x, int y, int bars) {
+  static const uint8_t H[4] = { 2, 3, 5, 7 };
+  for (int b = 0; b < 4; b++) {
+    if (b < bars) oled.fillRect(x + b * 3, y + 7 - H[b], 2, H[b], SSD1306_WHITE);
+    else          oled.drawFastHLine(x + b * 3, y + 6, 2, SSD1306_WHITE);   // empty bar = dot line
+  }
+  if (bars == 0) { oled.drawLine(x + 6, y, x + 10, y + 4, SSD1306_WHITE); oled.drawLine(x + 10, y, x + 6, y + 4, SSD1306_WHITE); }
+}
+
+int wifiBars() {
+  if (WiFi.status() != WL_CONNECTED) return 0;
+  int r = WiFi.RSSI();
+  return r > -55 ? 4 : r > -67 ? 3 : r > -78 ? 2 : 1;
+}
+
+// Home header: battery icon + percent on the left, light status on the right
+void drawHomeHeader() {
+  oled.setFont(); oled.setTextSize(1); oled.setTextColor(SSD1306_WHITE);
+  drawBatteryIcon(0, 0);
+  oled.setCursor(15, 0);
+  oled.print(battOk ? String(battPct) + "%" : String("--"));
+  drawRight(st.mode == M_OFF ? String("Light off") : "Light " + String(brightnessPct()) + "%", 0);
+  oled.drawFastHLine(0, 9, OLED_WIDTH, SSD1306_WHITE);
+}
+
+// Time in a large FreeFont, centred. In 12 h mode AM / PM sits small at its top right.
+// t == nullptr draws "--:--" (time not synced yet).
+void drawBigTime(const struct tm* t, const GFXfont* font, int baseline) {
+  String hm = t ? clockHM(*t) : String("--:--");
+  bool ampm = t && !CLOCK_24H;
+  oled.setFont(font); oled.setTextSize(1);
+  int16_t x1, y1; uint16_t w, h;
+  oled.getTextBounds(hm, 0, baseline, &x1, &y1, &w, &h);
+  int total = (int)w + (ampm ? 3 + 11 : 0);                 // "AM" in the 6 x 8 font is 11 px wide
+  int x = (OLED_WIDTH - total) / 2 - x1;
+  oled.setCursor(x, baseline); oled.print(hm);
+  if (ampm) { oled.setFont(); oled.setCursor(x + x1 + w + 3, y1); oled.print(clockAmPm(*t)); }
+  oled.setFont();
+}
+
 void drawHome() {
-  drawHeader("Light strip", lightStatusShort());
+  drawHomeHeader();
   oled.setFont(); oled.setTextSize(1);
+  struct tm t;
+  bool tv = getNow(t);
   if (portalActive) {
+    // Setup needs the address of the setup page, so it stays on this screen
     oled.setCursor(0, 15); oled.print("Setup mode. Join WiFi");
     oled.setCursor(0, 27); oled.print(fitText(AP_SSID, 21));
     oled.setCursor(0, 42); oled.print("then open");
+    if (WiFi.softAPgetStationNum() > 0) drawRight("Joined", 42);
+    else {
+      uint32_t up = millis() - portalStart;
+      drawRight("Off " + formatCountdown(up < portalTimeoutMs ? (portalTimeoutMs - up + 999) / 1000 : 0), 42);
+    }
     oled.setFont(&FreeSans9pt7b); oled.setCursor(0, 62); oled.print(apIP.toString());
-  } else if (noWifiMode) {
+  } else if (noWifiMode && !tv) {
     oled.setFont(&FreeSansBold9pt7b); oled.setCursor(0, 29); oled.print("No-WiFi mode");
-    oled.setFont(); oled.setCursor(0, 40); oled.print("Double clap to turn");
+    oled.setFont();
+    oled.setCursor(0, 40); oled.print(clapEnabled ? "Double clap to turn" : "Use the knob to turn");
     oled.setCursor(0, 50); oled.print("the light on or off");
   } else {
-    bool up = WiFi.status() == WL_CONNECTED;
-    oled.setCursor(0, 15); oled.print(up ? "Network" : "Reconnecting to");
-    oled.setCursor(0, 25); oled.print(fitText(connectedSsid, 21));
-    oled.setCursor(0, 39); oled.print("IP address");
-    String ip = WiFi.localIP().toString();
-    oled.setFont(&FreeSans9pt7b);
-    int16_t x1, y1; uint16_t w, h;
-    oled.getTextBounds(ip, 0, 62, &x1, &y1, &w, &h);
-    if (w > OLED_WIDTH) { oled.setFont(); oled.setCursor(0, 52); }
-    else oled.setCursor(0, 62);
-    oled.print(ip);
+    // Large time and date, readable from across the room
+    drawBigTime(tv ? &t : nullptr, &FreeSansBold18pt7b, 36);
+    oled.setFont(&FreeSansBold9pt7b);
+    drawCentered(tv ? dateShort(t) : String("Syncing time"), 51);
+    oled.setFont();
+    // Network status on the bottom line (no IP address: see the WiFi details menu)
+    if (noWifiMode) {
+      drawWifiIcon(0, 56, 0);
+      oled.setCursor(14, 56); oled.print(clapEnabled ? "No WiFi, clap on" : "No WiFi");
+    } else {
+      bool up = WiFi.status() == WL_CONNECTED;
+      drawWifiIcon(0, 56, wifiBars());
+      oled.setCursor(14, 56);
+      oled.print(up ? fitText(connectedSsid, 19) : String("Reconnecting..."));
+    }
   }
   oled.setFont();
+}
+
+// ---- clock screen: extra large time and date, seconds as a bar ----
+// No header, so the time can be as large as possible.
+void drawClock() {
+  struct tm t;
+  if (!getNow(t)) {
+    drawHeader("Clock", "");
+    oled.setFont(&FreeSansBold9pt7b); drawCentered("No time yet", 34);
+    oled.setFont(); oled.setTextSize(1);
+    drawCentered(noWifiMode || portalActive ? "Needs WiFi (NTP)" : "Syncing over WiFi", 50);
+    return;
+  }
+  drawBigTime(&t, &FreeSansBold24pt7b, 38);
+  oled.setFont(&FreeSansBold9pt7b);
+  drawCentered(dateShort(t), 56);
+  oled.setFont();
+  oled.drawFastHLine(0, 63, (t.tm_sec + 1) * OLED_WIDTH / 60, SSD1306_WHITE);   // seconds bar
+}
+
+// ---- battery calibration screen ----
+void drawBattCal() {
+  drawHeader("Battery cal", editCalMilli == (int)lroundf(battCal * 1000.0f) ? "" : "*");
+  char f[16]; snprintf(f, sizeof(f), "%d.%03d", editCalMilli / 1000, editCalMilli % 1000);
+  oled.setTextSize(3); drawCentered(f, 15);
+  oled.setTextSize(1);
+  String reads = "--";
+  if (battV >= 0 && battCal > 0) reads = String(battV / battCal * editCalMilli / 1000.0f, 2) + " V";
+  drawCentered("Reads " + reads, 43);
+  drawCentered("Turn, press to save", 54);
 }
 
 // ---- note screen ----
@@ -1075,11 +1476,13 @@ void wrapNote() {
   noteWrapDirty = false;
 }
 
+int notePerPage() { return max(1, OLED_HEIGHT / NOTE_FONTS[noteFont].lineH); }
+
 void drawNote() {
   if (imgOn) { oled.drawBitmap(0, 0, imgBits, OLED_WIDTH, OLED_HEIGHT, SSD1306_WHITE); return; }
   if (noteWrapDirty) wrapNote();
   const NoteFont& f = NOTE_FONTS[noteFont];
-  int perPage = max(1, OLED_HEIGHT / f.lineH);
+  int perPage = notePerPage();
   int pages   = (noteLineCount + perPage - 1) / perPage;
   int page    = pages > 1 ? (millis() / NOTE_PAGE_MS) % pages : 0;
   int first   = page * perPage;
@@ -1123,7 +1526,7 @@ void drawWifiInfo() {
   drawHeader("WiFi details", "");
   oled.setFont(); oled.setTextSize(1);
   String l[5];
-  if (noWifiMode)        { l[0] = "WiFi is off"; l[1] = "Mode: No-WiFi"; l[2] = "Double clap toggles"; }
+  if (noWifiMode)        { l[0] = "WiFi is off"; l[1] = "Mode: No-WiFi"; l[2] = clapEnabled ? "Double clap toggles" : "Double clap is off"; }
   else if (portalActive) { l[0] = "Setup portal on"; l[1] = String("AP: ") + AP_SSID; l[2] = "IP: " + apIP.toString(); }
   else {
     l[0] = "SSID: " + connectedSsid;
@@ -1135,12 +1538,27 @@ void drawWifiInfo() {
   for (int i = 0; i < 5; i++) { oled.setCursor(0, 14 + i * 10); oled.print(fitText(l[i], 21)); }
 }
 
+void drawBattery() {
+  drawHeader("Battery", battOk && battPct <= BATT_LOW_PCT ? "Low" : "");
+  if (!battOk) {
+    oled.setFont(&FreeSansBold9pt7b); drawCentered("No battery", 34);
+    oled.setFont(); oled.setTextSize(1);
+    drawCentered("Pin " + String(BATT_PIN) + ": " + String(battV < 0 ? 0 : battV, 2) + " V", 50);
+    return;
+  }
+  oled.setTextSize(3);
+  drawCentered(String(battPct) + "%", 16);
+  oled.setTextSize(1);
+  drawCentered(String(battV, 2) + " V", 41);
+  oled.drawRoundRect(4, 52, 120, 9, 3, SSD1306_WHITE);
+  oled.fillRoundRect(6, 54, 116 * battPct / 100, 5, 2, SSD1306_WHITE);
+}
+
 void drawAbout() {
   drawHeader("About", "");
   oled.setFont(&FreeSansBold9pt7b); drawCentered("Light strip", 29);
   oled.setFont(); oled.setTextSize(1);
-  drawCentered("Version " FW_VERSION, 36);
-  drawCentered("Designed by " FW_DESIGNER, 50);
+  drawCentered("Version " FW_VERSION, 46);
 }
 
 void drawMessage() {
@@ -1158,6 +1576,8 @@ void drawStatus(const String& l1, const String& l2) {       // used during start
 }
 
 void drawScreen() {
+  clockShownMin  = currentMinute();         // lets the home screen / menu redraw once per minute
+  clockShownTime = time(nullptr);           // lets the clock screen redraw once per second
   oled.clearDisplay();
   oled.setFont(); oled.setTextSize(1); oled.setTextColor(SSD1306_WHITE);
   switch (screen) {
@@ -1171,8 +1591,11 @@ void drawScreen() {
     case SCR_ON_DELAY:    drawDelay(true); break;
     case SCR_OFF_DELAY:   drawDelay(false); break;
     case SCR_WIFI_INFO:   drawWifiInfo(); break;
+    case SCR_BATTERY:     drawBattery(); break;
     case SCR_ABOUT:       drawAbout(); break;
     case SCR_MESSAGE:     drawMessage(); break;
+    case SCR_CLOCK:       drawClock(); break;
+    case SCR_BATT_CAL:    drawBattCal(); break;
   }
   oled.display();
 }
@@ -1205,14 +1628,21 @@ void openMenu(int sel) { goScreen(SCR_MENU); listSel = sel; }
 
 void selectMenuItem(int i) {
   switch (i) {
-    case 0: togglePower(); break;
-    case 1: editPct = brightnessPct(); goScreen(SCR_BRIGHTNESS); break;
-    case 2: goScreen(SCR_COLOUR); listSel = currentPresetIndex(); break;
-    case 3: editIndex = 0; goScreen(SCR_ON_DELAY); break;
-    case 4: editIndex = 0; goScreen(SCR_OFF_DELAY); break;
-    case 5: goScreen(SCR_WIFI_INFO); break;
-    case 6: goScreen(SCR_SAVED_WIFI); listSel = 0; break;
-    case 7: goScreen(SCR_ABOUT); break;
+    case MI_LIGHT:      togglePower(); break;
+    case MI_BRIGHTNESS: editPct = brightnessPct(); goScreen(SCR_BRIGHTNESS); break;
+    case MI_COLOUR:     goScreen(SCR_COLOUR); listSel = currentPresetIndex(); break;
+    case MI_ON_DELAY:   editIndex = 0; goScreen(SCR_ON_DELAY); break;
+    case MI_OFF_DELAY:  editIndex = 0; goScreen(SCR_OFF_DELAY); break;
+    case MI_CLOCK:      goScreen(SCR_CLOCK); break;
+    case MI_CLAP:
+      setClapEnabled(!clapEnabled);
+      showMessage(clapEnabled ? "Clap on" : "Clap off", clapEnabled ? "Clap twice to toggle" : "Use the knob", SCR_MENU);
+      break;
+    case MI_WIFI_INFO:  goScreen(SCR_WIFI_INFO); break;
+    case MI_SAVED_WIFI: goScreen(SCR_SAVED_WIFI); listSel = 0; break;
+    case MI_BATTERY:    goScreen(SCR_BATTERY); break;
+    case MI_BATT_CAL:   editCalMilli = (int)lroundf(battCal * 1000.0f); goScreen(SCR_BATT_CAL); break;
+    case MI_ABOUT:      goScreen(SCR_ABOUT); break;
   }
 }
 
@@ -1284,8 +1714,22 @@ void handleUi(uint32_t now) {
     }
 
     case SCR_WIFI_INFO:
+    case SCR_BATTERY:
     case SCR_ABOUT:
+    case SCR_CLOCK:
       if (infoRotate(steps) || sp) openMenu(menuSel);
+      break;
+
+    case SCR_BATT_CAL:
+      // turn = adjust (fast turn = bigger steps), press = save, long press = cancel
+      if (steps) {
+        int mult = abs(steps) >= CAL_FAST_STEPS ? CAL_FAST_MULT : 1;
+        editCalMilli = constrain(editCalMilli + steps * mult, CAL_MIN_MILLI, CAL_MAX_MILLI);
+      }
+      if (sp) {
+        setBatteryCal(editCalMilli / 1000.0f);
+        showMessage("Saved", "Factor " + String(battCal, 3), SCR_MENU);
+      }
       break;
 
     case SCR_SAVED_WIFI:
@@ -1301,7 +1745,7 @@ void handleUi(uint32_t now) {
         } else {
           setWifiFlag("nowifi", true);
           offlinePending = true; pendingAt = now + 300;
-          showMessage("WiFi off", "Double clap toggles", SCR_HOME);
+          showMessage("WiFi off", clapEnabled ? "Double clap toggles" : "Use the knob", SCR_HOME);
         }
       }
       break;
@@ -1324,31 +1768,54 @@ void handleUi(uint32_t now) {
     default: break;
   }
 
-  // Idle: after the knob has not been used for a while, show the note
-  if (!input && screen != SCR_NOTE && now - lastInput > (uint32_t)noteIdleS * 1000UL) {
+  // Knob idle: show the note (the clock and battery cal screens stay on)
+  if (!input && screen != SCR_NOTE && screen != SCR_CLOCK && screen != SCR_BATT_CAL && now - lastInput > (uint32_t)noteIdleS * 1000UL) {
     Screen target = (noteText.length() || imgOn) ? SCR_NOTE : SCR_HOME;
     if (screen != target) goScreen(target);
   }
 }
 
+// Screens that change on their own; others redraw only when oledDirty is set (a refresh takes ~25 ms)
+bool screenNeedsTick() {
+  switch (screen) {
+    case SCR_ON_DELAY:  return onTimer.active;
+    case SCR_OFF_DELAY: return offTimer.active;
+    case SCR_WIFI_INFO: return !noWifiMode && !portalActive;
+    case SCR_NOTE:      return !imgOn && (noteWrapDirty || noteLineCount > notePerPage());
+    case SCR_CLOCK:     return time(nullptr) != clockShownTime;       // every new second
+    case SCR_BATT_CAL:  return true;                                  // live battery reading
+    case SCR_HOME:      return portalActive || currentMinute() != clockShownMin;   // portal countdown / clock
+    case SCR_MENU:      return currentMinute() != clockShownMin;      // once per minute
+    default:            return false;
+  }
+}
+
 void updateOled(uint32_t now) {
   if (!oledOk) return;
-  bool live = screen != SCR_MENU && screen != SCR_COLOUR && screen != SCR_SAVED_WIFI && screen != SCR_WIFI_ACTION;
-  if (oledDirty || (live && now - lastOledDraw >= OLED_REFRESH_MS)) {
+  static uint32_t lastTickCheck = 0;
+  bool tick = false;
+  // Live screens are checked every OLED_TICK_CHECK_MS; the clock screen skips the 1 s limit
+  if (!oledDirty && (screen == SCR_CLOCK || now - lastOledDraw >= OLED_REFRESH_MS) &&
+      now - lastTickCheck >= OLED_TICK_CHECK_MS) {
+    lastTickCheck = now;
+    tick = screenNeedsTick();
+  }
+  if (oledDirty || tick) {
     oledDirty = false; lastOledDraw = now;
     drawScreen();
   }
 }
 
 // =====================================================================
-//                          Dashboard web page
+//   Dashboard web page (same API as the Android app; it also uses the
+//   optional "clap" and "bcal" fields, which the app ignores)
 // =====================================================================
 const char CONTROL_PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Light strip</title>
+<title>iLamp</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
 :root{
  --bg:#FAFAFA;--surface:#FFFFFF;--line:#E7E7E4;--line-strong:#D6D6D2;
@@ -1449,6 +1916,8 @@ input[type=range]:active::-webkit-slider-thumb{transform:scale(1.1)}
 .sw{aspect-ratio:1;border-radius:50%;border:1px solid rgba(0,0,0,.08);transition:transform .18s}
 .sw:hover{transform:scale(1.08)}
 .note{padding:14px 16px;background:var(--bg);border-radius:var(--r-ctl);color:var(--mute);font-size:13px}
+.caution{padding:12px 14px;border:1px solid #F2C14E;background:#FFF8E6;border-radius:var(--r-ctl);color:#6B4E00;font-size:13px;line-height:1.5;margin-top:16px}
+.caution b{display:block;color:#8A5A00;font-weight:600;margin-bottom:2px}
 
 /* ---------- Schedule ---------- */
 .srow{padding-top:20px}
@@ -1488,6 +1957,7 @@ textarea{width:100%;min-height:84px;resize:vertical;padding:10px 12px;border:1px
 .seg button.on{background:var(--accent);color:#fff}
 .save-row{display:flex;align-items:center;gap:14px;margin-top:24px}
 .ok{color:#22A06B;font-size:13px}
+.primary:disabled{opacity:.4;cursor:default;transform:none}
 
 /* ---------- Saved WiFi ---------- */
 .wifi{margin-top:24px}
@@ -1507,7 +1977,7 @@ textarea{width:100%;min-height:84px;resize:vertical;padding:10px 12px;border:1px
 .form .show{display:flex;align-items:center;gap:8px;font-weight:400;color:var(--mute);font-size:13px;margin:12px 0 20px}
 
 /* ---------- Footer ---------- */
-.device{display:grid;grid-template-columns:repeat(4,auto) 1fr;gap:4px 32px;margin-top:48px;padding-top:24px;border-top:1px solid var(--line);font-size:13px}
+.device{display:grid;grid-template-columns:repeat(5,auto) 1fr;gap:4px 32px;margin-top:48px;padding-top:24px;border-top:1px solid var(--line);font-size:13px}
 .device dt{color:var(--mute)}
 .device dd{font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px}
 .device .text-btn{justify-self:end;align-self:center}
@@ -1530,7 +2000,7 @@ textarea{width:100%;min-height:84px;resize:vertical;padding:10px 12px;border:1px
 </style></head><body>
 <main class="app">
  <header class="top">
-  <div class="brand">Light strip<small>v0.1</small></div>
+  <div class="brand">iLamp<small>v0.1</small></div>
   <div class="status" id="status"><i></i><span>Connecting</span></div>
  </header>
 
@@ -1590,7 +2060,14 @@ textarea{width:100%;min-height:84px;resize:vertical;padding:10px 12px;border:1px
     <button class="tile" data-m="white"><span class="dot"></span><span><b>White</b><small>All channels</small></span></button>
     <button class="tile" data-m="rainbow"><span class="dot"></span><span><b>Rainbow</b><small>Moving spectrum</small></span></button>
     <button class="tile" data-m="blink"><span class="dot"></span><span><b>Blink</b><small>On and off</small></span></button>
-    <button class="tile wide" data-m="music"><span class="dot"></span><span><b>Music</b><small>Flashes on each bass beat from the microphone</small></span></button>
+    <button class="tile wide" data-m="music"><span class="dot"></span><span><b>Music</b><small>Kick, snare, hi-hat and bass each light up differently</small></span></button>
+   </section>
+
+   <section class="card" id="clapCard" hidden>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:16px">
+     <div><h2>Double clap</h2><p class="sub">Clap twice to turn the light on or off. Not active in Music mode.</p></div>
+     <button class="switch" id="clapSw" role="switch" aria-checked="false" aria-label="Double clap detection"></button>
+    </div>
    </section>
 
    <section class="card panel" data-p="color">
@@ -1638,9 +2115,9 @@ textarea{width:100%;min-height:84px;resize:vertical;padding:10px 12px;border:1px
      <button class="chip" data-on="1200" data-off="1200">Slow</button><button class="chip" data-on="100" data-off="1400">Beacon</button></div>
    </section>
    <section class="card panel" data-p="music" hidden>
-    <h2>Music</h2><p class="sub">The strip flashes on each bass beat, then fades out.</p>
+    <h2>Music</h2><p class="sub">Kick flashes the whole strip in this colour. Snare bursts from the centre, hi-hats sparkle, and sustained bass glows.</p>
     <label class="picker"><input type="color" id="mcol"><span id="mcolHex"></span></label>
-    <p class="note" style="margin-top:16px">Only the bass range is used, so voices and claps don't trigger flashes. Place the microphone near the speaker.</p>
+    <p class="note" style="margin-top:16px">Place the microphone near the speaker. Works best with electronic music, dubstep and beatbox.</p>
    </section>
   </div>
 
@@ -1680,6 +2157,23 @@ textarea{width:100%;min-height:84px;resize:vertical;padding:10px 12px;border:1px
     <div class="seg" id="idleSeg"><button data-i="10">10 s</button><button data-i="20">20 s</button><button data-i="60">1 min</button><button data-i="300">5 min</button></div>
     <div class="save-row"><button class="primary" id="noteSave">Save to display</button><span class="ok" id="noteMsg" hidden>Saved. Showing on the display now.</span></div>
    </section>
+
+   <section class="card" id="calCard" hidden>
+    <h2>Battery calibration</h2>
+    <p class="sub">Measure the battery with a multimeter, then adjust the factor until the reading matches.</p>
+    <div class="caution" role="note"><b>&#9888; Caution</b>Calibrate only with a fully charged battery. When the battery is full, set the factor so the reading shows 12.6 V.</div>
+    <div class="label" style="margin-top:20px"><span>Battery now</span><output id="calNow">-</output></div>
+    <span class="lab" style="margin-top:12px">Factor</span>
+    <div class="custom">
+     <button class="chip" data-cal="-0.001" aria-label="Lower by 0.001">&minus;</button>
+     <input type="number" id="calF" min="0.3" max="2" step="0.001" inputmode="decimal" aria-label="Calibration factor">
+     <button class="chip" data-cal="0.001" aria-label="Raise by 0.001">+</button>
+    </div>
+    <div class="label" style="margin-top:12px"><span>Reads with this factor</span><output id="calRead">-</output></div>
+    <span class="lab">Or enter what the multimeter shows</span>
+    <div class="custom"><input type="number" id="calMeter" min="0" step="0.01" placeholder="Volts" inputmode="decimal" aria-label="Multimeter voltage"><button class="primary" id="calMeterUse">Use</button></div>
+    <div class="save-row"><button class="primary" id="calSave">Save factor</button><span class="ok" id="calMsg" hidden>Saved to the lamp.</span></div>
+   </section>
   </div>
  </div>
 
@@ -1709,9 +2203,10 @@ textarea{width:100%;min-height:84px;resize:vertical;padding:10px 12px;border:1px
   <div><dt>Network</dt><dd id="dSsid">-</dd></div>
   <div><dt>Signal</dt><dd id="dSig">-</dd></div>
   <div><dt>Sound</dt><dd id="dSound">-</dd></div>
+  <div><dt>Battery</dt><dd id="dBat">-</dd></div>
   <button class="text-btn" id="wifiReset">Forget all WiFi and restart setup</button>
  </dl>
- <footer class="credit"><span>Version 0.1</span><span>Designed by Ro-Han G.</span></footer>
+ <footer class="credit"><span>Version 0.1</span><span>Ro-HanG</span></footer>
 </main>
 
 <script>
@@ -1734,7 +2229,7 @@ const TITLES={off:'Off',color:'Colour',warm:'Warm white',cold:'Cold white',white
 function detail(){const p=Math.round(S.bri/2.55)+'% brightness';
  switch(S.mode){case 'off':return 'Pull the cord or use the switch to turn it on';
   case 'color':return hex(S.r,S.g,S.b).toUpperCase()+', '+p;case 'warm':return S.warm+' K, '+p;case 'cold':return S.cold+' K, '+p;
-  case 'rainbow':return 'Speed '+S.speed+', '+p;case 'music':return 'Flashes on each beat, '+p;
+  case 'rainbow':return 'Speed '+S.speed+', '+p;case 'music':return 'Kick, snare, hi-hat and bass, '+p;
   case 'blink':return (S.on/1000)+' s on, '+(S.off/1000)+' s off'}return p}
 
 /* ---------- networking ---------- */
@@ -1790,6 +2285,24 @@ function labels(){
 function setPickers(h){['col','bcol','mcol'].forEach(i=>$(i).value=h)}
 document.querySelectorAll('.tile').forEach(t=>t.onclick=()=>send('mode='+t.dataset.m));
 $('power').onclick=()=>send('power='+(S&&S.mode=='off'?1:0));
+$('clapSw').onclick=()=>{if(S)send('clap='+(S.clap?0:1))};
+
+/* ---------- battery calibration ---------- */
+let calTouched=false;
+const calIn=$('calF');
+const calRaw=()=>S&&S.bcal>0?S.bv/S.bcal:0;
+const calClamp=f=>Math.min(2,Math.max(0.3,f));
+function showCal(){if(!S||S.bcal===undefined)return;const f=parseFloat(calIn.value);
+ $('calNow').textContent=S.bok?S.bv.toFixed(2)+' V, '+S.bp+'%':'No battery';
+ $('calRead').textContent=S.bok&&f>0?(calRaw()*f).toFixed(2)+' V':'-';
+ $('calSave').disabled=!(f>=0.3&&f<=2)||Math.round(f*1000)==Math.round(S.bcal*1000)}
+calIn.oninput=()=>{calTouched=true;showCal()};
+document.querySelectorAll('[data-cal]').forEach(b=>b.onclick=()=>{if(!S)return;const f=parseFloat(calIn.value)||S.bcal;calIn.value=calClamp(f+(+b.dataset.cal)).toFixed(3);calTouched=true;showCal()});
+$('calMeterUse').onclick=()=>{const m=parseFloat($('calMeter').value);if(!(m>0)||!S||!S.bok||!calRaw()){$('calMeter').focus();return}
+ calIn.value=calClamp(m/calRaw()).toFixed(3);calTouched=true;showCal()};
+$('calMeter').onkeydown=e=>{if(e.key=='Enter')$('calMeterUse').click()};
+$('calSave').onclick=()=>{const f=parseFloat(calIn.value);if(!(f>=0.3&&f<=2))return;
+ calTouched=false;send('bcal='+f.toFixed(3));$('calMeter').value='';const m=$('calMsg');m.hidden=false;setTimeout(()=>m.hidden=true,3000)};
 $('warm').oninput=e=>{labels();send('mode=warm&warm='+e.target.value)};
 $('cold').oninput=e=>{labels();send('mode=cold&cold='+e.target.value)};
 $('spd').oninput=e=>{labels();send('mode=rainbow&speed='+e.target.value)};
@@ -1876,45 +2389,71 @@ function sync(full){
  left.on=S.onT;total.on=S.onTotal||S.onT;left.off=S.offT;total.off=S.offTotal||S.offT;showTimers();
  $('dIp').textContent=S.ip;$('dSsid').textContent=S.ssid||'-';
  $('dSig').textContent=S.rssi>-60?'Strong':S.rssi>-72?'Good':S.rssi>-82?'Fair':'Weak';
- $('dSound').textContent=S.sys=='music'?'Beat sync':'Double clap toggles';
+ $('dSound').textContent=S.sys=='music'?'Beat sync':S.clap===false?'Clap off':'Double clap toggles';
+ $('clapCard').hidden=S.clap===undefined;   /* older firmware without the clap setting: hide */
+ $('clapSw').setAttribute('aria-checked',!!S.clap);
+ $('calCard').hidden=S.bcal===undefined;   /* older firmware without the setting: hide */
+ if(S.bcal!==undefined){if(!calTouched&&document.activeElement!=calIn)calIn.value=S.bcal.toFixed(3);showCal()}
+ $('dBat').textContent=S.bok?S.bp+'%, '+S.bv.toFixed(2)+' V'+(S.bp<=15?' (low)':''):'Not detected';
 }
 setInterval(()=>{let ch=false;['on','off'].forEach(t=>{if(left[t]>0){left[t]--;ch=true;if(!left[t])setTimeout(()=>load(false),1500)}});if(ch)showTimers()},1000);
-setInterval(()=>load(false),4000);
+setInterval(()=>{if(!document.hidden)load(false)},4000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){load(false);loadNets()}});
 load(true);loadNets();
 </script></body></html>
 )rawliteral";
 
 String stateJson() {
-  String j = "{";
-  j += "\"ver\":\"" FW_VERSION "\",";
-  j += "\"mode\":\"" + String(MODE_NAMES[st.mode]) + "\",";
-  j += "\"last\":\"" + String(MODE_NAMES[st.lastMode]) + "\",";
-  j += "\"sys\":\"" + String(sysMode() == SYS_MUSIC ? "music" : "auto") + "\",";
-  j += "\"r\":" + String(col.r) + ",\"g\":" + String(col.g) + ",\"b\":" + String(col.b) + ",";
-  j += "\"bri\":" + String(col.bri) + ",";
-  j += "\"warm\":" + String(st.warmK) + ",\"cold\":" + String(st.coldK) + ",";
-  j += "\"speed\":" + String(st.speed) + ",";
-  j += "\"on\":" + String(st.onMs) + ",\"off\":" + String(st.offMs) + ",";
-  j += "\"onT\":" + String(timerLeftS(onTimer)) + ",\"onTotal\":" + String(onTimer.active ? onTimer.total : 0) + ",";
-  j += "\"offT\":" + String(timerLeftS(offTimer)) + ",\"offTotal\":" + String(offTimer.active ? offTimer.total : 0) + ",";
-  j += "\"note\":\"" + jsonEscape(noteText) + "\",";
-  j += "\"nfont\":" + String(noteFont) + ",\"nalign\":" + String(noteAlign) + ",\"nidle\":" + String(noteIdleS) + ",";
-  j += "\"img\":" + String(imgOn ? "true" : "false") + ",";
-  j += "\"ssid\":\"" + jsonEscape(connectedSsid) + "\",";
-  j += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
-  j += "\"host\":\"" + String(HOSTNAME) + "\",";
-  j += "\"rssi\":" + String(WiFi.RSSI()) + "}";
+  String j;
+  j.reserve(768);                      // one allocation instead of dozens of re-allocations
+  j += "{\"ver\":\"" FW_VERSION "\",";
+  j += "\"mode\":\"";  j += MODE_NAMES[st.mode];     j += "\",";
+  j += "\"last\":\"";  j += MODE_NAMES[st.lastMode]; j += "\",";
+  j += "\"sys\":\"";   j += sysMode() == SYS_MUSIC ? "music" : "auto"; j += "\",";
+  j += "\"r\":";       j += col.r;
+  j += ",\"g\":";      j += col.g;
+  j += ",\"b\":";      j += col.b;
+  j += ",\"bri\":";    j += col.bri;
+  j += ",\"warm\":";   j += st.warmK;
+  j += ",\"cold\":";   j += st.coldK;
+  j += ",\"speed\":";  j += st.speed;
+  j += ",\"on\":";     j += st.onMs;
+  j += ",\"off\":";    j += st.offMs;
+  j += ",\"onT\":";    j += timerLeftS(onTimer);
+  j += ",\"onTotal\":";  j += onTimer.active ? onTimer.total : 0;
+  j += ",\"offT\":";   j += timerLeftS(offTimer);
+  j += ",\"offTotal\":"; j += offTimer.active ? offTimer.total : 0;
+  j += ",\"note\":\""; j += jsonEscape(noteText); j += "\"";
+  j += ",\"nfont\":";  j += noteFont;
+  j += ",\"nalign\":"; j += noteAlign;
+  j += ",\"nidle\":";  j += noteIdleS;
+  j += ",\"img\":";    j += imgOn ? "true" : "false";
+  j += ",\"ssid\":\""; j += jsonEscape(connectedSsid); j += "\"";
+  j += ",\"ip\":\"";   j += WiFi.localIP().toString(); j += "\"";
+  j += ",\"host\":\""; j += HOSTNAME; j += "\"";
+  j += ",\"bok\":";    j += battOk ? "true" : "false";
+  j += ",\"bv\":";     j += String(battV < 0 ? 0 : battV, 2);
+  j += ",\"bp\":";     j += battPct;
+  j += ",\"rssi\":";   j += WiFi.RSSI();
+  // Extras for the dashboard (double clap switch, battery calibration). New keys only.
+  j += ",\"clap\":";   j += clapEnabled ? "true" : "false";
+  j += ",\"bcal\":";   j += String(battCal, 3);
+  j += "}";
   return j;
 }
 
 String wifiJson() {
-  String j = "{\"max\":" + String(MAX_SAVED_WIFI) + ",\"list\":[";
+  String j;
+  j.reserve(64 + wifiCount * 96);
+  j += "{\"max\":"; j += MAX_SAVED_WIFI; j += ",\"list\":[";
+  bool up = WiFi.status() == WL_CONNECTED;
   for (int i = 0; i < wifiCount; i++) {
     if (i) j += ",";
-    bool c = wifiSsid[i] == connectedSsid && WiFi.status() == WL_CONNECTED;
-    j += "{\"ssid\":\"" + jsonEscape(wifiSsid[i]) + "\",\"connected\":" + (c ? "true" : "false") + "}";
+    bool c = up && wifiSsid[i] == connectedSsid;
+    j += "{\"ssid\":\""; j += jsonEscape(wifiSsid[i]); j += "\",\"connected\":"; j += c ? "true" : "false"; j += "}";
   }
-  return j + "]}";
+  j += "]}";
+  return j;
 }
 
 void sendJson(const String& j) {
@@ -1923,14 +2462,20 @@ void sendJson(const String& j) {
 }
 void sendState() { sendJson(stateJson()); }
 
-void handleControlPage() { server.send_P(200, "text/html", CONTROL_PAGE); }
+// The page is only sent again when the firmware changed
+void handleControlPage() {
+  if (server.header("If-None-Match") == PAGE_ETAG) { server.send(304); return; }
+  server.sendHeader("ETag", PAGE_ETAG);
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send_P(200, "text/html", CONTROL_PAGE);
+}
 
 void handleApiSet() {
   if (server.hasArg("mode")) {
     String m = server.arg("mode");
-    for (uint8_t i = 0; i < M_COUNT; i++) if (m == MODE_NAMES[i]) setMode(i);
+    for (uint8_t i = 0; i < M_COUNT; i++) if (m == MODE_NAMES[i]) { setMode(i); break; }
   }
-  if (server.hasArg("power")) setMode(server.arg("power") == "1" ? st.lastMode : M_OFF);
+  if (server.hasArg("power")) setMode(server.arg("power") == "1" ? st.lastMode : (uint8_t)M_OFF);
   if (server.hasArg("c")) {
     uint32_t v = strtoul(server.arg("c").c_str(), nullptr, 16);
     col.r = (v >> 16) & 0xFF; col.g = (v >> 8) & 0xFF; col.b = v & 0xFF;
@@ -1941,6 +2486,12 @@ void handleApiSet() {
   if (server.hasArg("speed")) st.speed = constrain(server.arg("speed").toInt(), 1, 100);
   if (server.hasArg("on"))    st.onMs  = constrain(server.arg("on").toInt(),    50, 5000);
   if (server.hasArg("off"))   st.offMs = constrain(server.arg("off").toInt(),   50, 5000);
+  // Dashboard extras: clap=1/0, bcal=<factor> (0.300 to 2.000)
+  if (server.hasArg("clap")) setClapEnabled(server.arg("clap") == "1");
+  if (server.hasArg("bcal")) {
+    int m = (int)lroundf(server.arg("bcal").toFloat() * 1000.0f);
+    if (m >= CAL_MIN_MILLI && m <= CAL_MAX_MILLI) setBatteryCal(m / 1000.0f);
+  }
   markChanged();
   sendState();
 }
@@ -1950,7 +2501,6 @@ void handleApiTimer() {
   long mins = constrain(server.arg("min").toInt(), 0, 1440);
   startTimer(isOn ? onTimer : offTimer, mins);
   if (!isOn && mins > 0 && st.mode == M_OFF) { setMode(st.lastMode); markChanged(); }
-  Serial.printf("%s delay: %ld min\n", isOn ? "On" : "Off", mins);
   sendState();
 }
 
@@ -1966,20 +2516,25 @@ void handleApiNote() {
   sendState();
 }
 
+static inline uint8_t hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return 0;
+}
+
 // POST bmp=<2048 hex chars> (128x64, row by row, leftmost pixel in the high bit) or clear=1
 void handleApiImage() {
   if (server.hasArg("clear")) {
     imgOn = false;
   } else {
-    const String& h = server.arg("bmp");
+    const String h = server.arg("bmp");
     if (h.length() != IMG_BYTES * 2) {
       server.send(400, "application/json", "{\"error\":\"Picture must be 128x64\"}");
       return;
     }
-    for (int i = 0; i < IMG_BYTES; i++) {
-      char b[3] = { h[i * 2], h[i * 2 + 1], 0 };
-      imgBits[i] = (uint8_t)strtoul(b, nullptr, 16);
-    }
+    const char* p = h.c_str();
+    for (int i = 0; i < IMG_BYTES; i++) imgBits[i] = (hexNibble(p[i * 2]) << 4) | hexNibble(p[i * 2 + 1]);
     imgOn = true;
   }
   saveImage();
@@ -2018,6 +2573,8 @@ void handleWifiReset() {
 }
 
 void startControlServer() {
+  static const char* HEADERS[] = { "If-None-Match" };      // needed for the page ETag
+  server.collectHeaders(HEADERS, 1);
   server.on("/",                HTTP_GET,  handleControlPage);
   server.on("/api/state",       HTTP_GET,  sendState);
   server.on("/api/set",         HTTP_GET,  handleApiSet);
@@ -2033,7 +2590,6 @@ void startControlServer() {
   server.begin();
   if (MDNS.begin(HOSTNAME)) {
     MDNS.addService("http", "tcp", 80);
-    Serial.printf("Open http://%s.local or http://%s\n", HOSTNAME, WiFi.localIP().toString().c_str());
   }
 }
 
@@ -2041,10 +2597,10 @@ void startControlServer() {
 //                     Captive portal (WiFi setup page)
 // =====================================================================
 void scanNetworks() {
-  Serial.println("Scanning networks...");
   int n = WiFi.scanNetworks();
   networkListHtml = "";
   if (n <= 0) { networkListHtml = F("<p class='empty'>No networks found. Move closer to your router and scan again.</p>"); return; }
+  networkListHtml.reserve(n * 220);
   int idx[n];
   for (int i = 0; i < n; i++) idx[i] = i;
   for (int i = 0; i < n - 1; i++)
@@ -2111,7 +2667,7 @@ input:focus{outline:none;border-color:var(--accent)}
 </style></head><body><div class="wrap">
 )rawliteral";
 const char PORTAL_FOOT[] PROGMEM = R"rawliteral(
-<footer class='credit'><span>Version 0.1</span><span>Designed by Ro-Han G.</span></footer>
+<footer class='credit'><span>Version 0.1</span></footer>
 </div><script>
 document.querySelectorAll('.net').forEach(n=>n.onclick=()=>{
  document.querySelectorAll('.net').forEach(x=>x.classList.remove('sel'));
@@ -2121,8 +2677,16 @@ const sh=document.getElementById('sh');if(sh)sh.onchange=()=>document.getElement
 </script></body></html>
 )rawliteral";
 
+// Starts a portal page with enough room reserved for the whole response
+String portalPage(size_t extra) {
+  String page;
+  page.reserve(sizeof(PORTAL_HEAD) + sizeof(PORTAL_FOOT) + extra);
+  page += FPSTR(PORTAL_HEAD);
+  return page;
+}
+
 void handlePortalRoot() {
-  String page = FPSTR(PORTAL_HEAD);
+  String page = portalPage(networkListHtml.length() + 1024);
   page += F("<h1>Connect to WiFi</h1><p class='lead'>Choose the network your light strip should join.</p><div class='card'>");
   page += networkListHtml;
   page += F("</div><a class='rescan' href='/scan'>Scan again</a>"
@@ -2147,7 +2711,7 @@ void handlePortalSave() {
   if (ssid.length() == 0) { server.send(400, "text/html", "Enter a network name. <a href='/'>Go back</a>"); return; }
   addNetwork(ssid, pass);
   preferredSsid = ssid; saveNetworks();
-  String page = FPSTR(PORTAL_HEAD);
+  String page = portalPage(640);
   page += "<div class='done'><h1>Connecting</h1><p>The light strip is restarting and joining <b>" + htmlEscape(ssid) +
           "</b>.</p><p>Reconnect your phone to your usual WiFi, then open <b>http://" + String(HOSTNAME) +
           ".local</b>. The address is also shown on the display.</p><p>If the password was wrong, the <b>" + String(AP_SSID) +
@@ -2159,7 +2723,7 @@ void handlePortalSave() {
 
 void handlePortalOffline() {
   setWifiFlag("nowifi", true);
-  String page = FPSTR(PORTAL_HEAD);
+  String page = portalPage(512);
   page += F("<div class='done'><h1>Running without WiFi</h1><p>The setup network turns off now. "
             "Double clap, or use the knob, to control the light.</p><p>To set up WiFi later, press the knob, "
             "open <b>Saved WiFi</b> and choose <b>Turn WiFi on</b>.</p></div>");
@@ -2174,7 +2738,6 @@ void handleCaptive() {
 }
 
 void startPortal() {
-  Serial.println("Starting captive portal...");
   leaveMusicIfActive();
   WiFi.disconnect(true);
   delay(100);                                   // setup only
@@ -2204,10 +2767,9 @@ void startPortal() {
   portalActive = true;
   portalStart = millis();
   oledDirty = true;
-  Serial.printf("Portal ready: join \"%s\" -> http://%s\n", AP_SSID, apIP.toString().c_str());
 }
 
-void enterNoWifiMode(const char* reason) {
+void enterNoWifiMode() {
   if (portalActive) { server.stop(); dnsServer.stop(); WiFi.softAPdisconnect(true); }
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -2215,7 +2777,6 @@ void enterNoWifiMode(const char* reason) {
   noWifiMode   = true;
   leaveMusicIfActive();
   oledDirty = true;
-  Serial.printf("No-WiFi mode (%s)\n", reason);
 }
 
 // =====================================================================
@@ -2223,7 +2784,7 @@ void enterNoWifiMode(const char* reason) {
 // =====================================================================
 // Tries the preferred network first, then the others from strongest to weakest.
 bool connectToSavedWiFi() {
-  if (wifiCount == 0) { Serial.println("No saved networks."); return false; }
+  if (wifiCount == 0) return false;
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
   setReducedTxPower();
@@ -2244,7 +2805,6 @@ bool connectToSavedWiFi() {
 
   for (int k = 0; k < wifiCount; k++) {
     int i = order[k];
-    Serial.printf("Connecting to \"%s\"", wifiSsid[i].c_str());
     drawStatus("Connecting", wifiSsid[i]);
     WiFi.begin(wifiSsid[i].c_str(), wifiPass[i].c_str());
     WiFi.setTxPower(TX_POWER);
@@ -2256,42 +2816,25 @@ bool connectToSavedWiFi() {
     if (WiFi.status() == WL_CONNECTED) {
       connectedSsid = wifiSsid[i];
       WiFi.setAutoReconnect(true);
-      Serial.printf("\nConnected! IP: %s  RSSI: %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
       return true;
     }
-    Serial.println(" failed");
     WiFi.disconnect();
   }
   return false;
 }
 
 // =====================================================================
-//                              Debug output
-// =====================================================================
-void debugPrint(uint32_t now) {
-#if DEBUG
-  static uint32_t lastPrint = 0;
-  if (now - lastPrint < DEBUG_INTERVAL_MS) return;
-  lastPrint = now;
-  Serial.printf("mode:%s light:%s level:%u bass:%u bassAvg:%u\n",
-                SYS_NAMES[sysMode()], MODE_NAMES[st.mode], soundLevel, bassLevel,
-                (unsigned)sqrtf((float)bassAvgEnergy));
-#endif
-}
-
-// =====================================================================
 //                           Setup / Loop
 // =====================================================================
 void setup() {
-  Serial.begin(115200);
-  delay(500);
-  Serial.println("\nLight strip v" FW_VERSION " - designed by " FW_DESIGNER);
+  setCpuFrequencyMhz(CPU_MHZ);
+  delay(500);                   // let the OLED and the supply settle
+  initClock();
 
   // OLED
   Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
   Wire.setClock(OLED_I2C_HZ);
   oledOk = oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
-  Serial.println(oledOk ? "OLED ready" : "OLED not found - check wiring / address");
   drawStatus("Starting", "Version " FW_VERSION);
 
   // LED strip: restore the last colour and settings
@@ -2302,20 +2845,25 @@ void setup() {
   updateLEDs();
 
   initEncoder();
+  initBattery();
+  updateBattery(millis());
+  initBandFilters();
   micReady = initMic();
-  Serial.println(micReady ? "Microphone ready (I2S, 16 kHz)" : "Microphone init FAILED - check wiring");
 
   WiFi.persistent(false);
   loadWifiSettings();
 
-  if (noWifiMode)                     enterNoWifiMode("saved choice");
+  if (noWifiMode)                     enterNoWifiMode();
   else if (portalOnce)                startPortal();
-  else if (connectToSavedWiFi())      startControlServer();
-  else                                startPortal();
+  else if (connectToSavedWiFi())      { startNtp(); startControlServer(); }
+  else {
+    // Saved WiFi not found: short setup portal, then No-WiFi mode (next start retries)
+    if (wifiCount > 0) { portalAfterFail = true; portalTimeoutMs = PORTAL_RETRY_TIMEOUT; }
+    startPortal();
+  }
 
   lastInput = millis();
   goScreen(SCR_HOME);
-  DBG("System mode: %s\n", SYS_NAMES[sysMode()]);
 }
 
 void loop() {
@@ -2325,27 +2873,33 @@ void loop() {
 
   static SysMode lastSys = sysMode();
   SysMode sm = sysMode();
-  if (sm != lastSys) { resetClapDetector(); beatSeen = false; DBG("System mode: %s\n", SYS_NAMES[sm]); lastSys = sm; }
-  if (sm != SYS_MUSIC) updateClapSequence(now);
+  if (sm != lastSys) { resetClapDetector(); resetDrums(); lastSys = sm; }
+  if (sm != SYS_MUSIC && clapEnabled) updateClapSequence(now);
 
   updateTimers(now);
+  updateBattery(now);
   updateLEDs();
   handleUi(now);
   updateOled(now);
-  debugPrint(now);
 
   if (savePending && now - lastChange > SAVE_DELAY_MS) { savePending = false; saveIfChanged(); }
   if (restartPending && (int32_t)(now - pendingAt) >= 0) ESP.restart();
-  if (offlinePending && (int32_t)(now - pendingAt) >= 0) { offlinePending = false; enterNoWifiMode("chosen by user"); }
+  if (offlinePending && (int32_t)(now - pendingAt) >= 0) { offlinePending = false; enterNoWifiMode(); }
 
-  if (noWifiMode) return;
+  if (noWifiMode) {
+    // Nothing to serve: idle briefly (the I2S DMA buffers 128 ms of audio)
+    delay(IDLE_YIELD_MS);
+    return;
+  }
 
   if (portalActive) {
     dnsServer.processNextRequest();
     server.handleClient();
-    if (WiFi.softAPgetStationNum() == 0 && now - portalStart > PORTAL_TIMEOUT) {
-      if (wifiCount > 0) { Serial.println("Portal timeout, restarting to retry WiFi..."); ESP.restart(); }
-      else enterNoWifiMode("setup timed out");
+    // Closes once its time is up and no phone is joined to it
+    if (WiFi.softAPgetStationNum() == 0 && now - portalStart > portalTimeoutMs) {
+      if (portalAfterFail)    enterNoWifiMode();
+      else if (wifiCount > 0) ESP.restart();
+      else                    enterNoWifiMode();
     }
     return;
   }
@@ -2354,10 +2908,9 @@ void loop() {
 
   static uint32_t lostSince = 0;
   if (WiFi.status() != WL_CONNECTED) {
-    if (lostSince == 0) { lostSince = now; oledDirty = true; Serial.println("WiFi lost, auto-reconnecting..."); }
-    else if (now - lostSince > 60000) { Serial.println("Reconnect failed, restarting..."); ESP.restart(); }
+    if (lostSince == 0) { lostSince = now; oledDirty = true; }
+    else if (now - lostSince > 60000) ESP.restart();
   } else if (lostSince != 0) {
     lostSince = 0; oledDirty = true;
-    Serial.println("WiFi reconnected.");
   }
 }
